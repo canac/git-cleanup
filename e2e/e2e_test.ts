@@ -238,4 +238,29 @@ describe("cleanup multi-repo E2E", () => {
     expect(await $`git -C ${a.repo} worktree list`.text()).toMatch(/^[^ ]+project-a .+\[main\]$/gm);
     expect(await $`git -C ${b.repo} worktree list`.text()).toMatch(/^[^ ]+project-b .+\[main\]$/gm);
   });
+
+  it("prompts for missing worktrees", async () => {
+    const { repo, worktree } = await setupRepoWithWorktree("project-a");
+    await Deno.remove(worktree, { recursive: true });
+
+    using multiSelectStub = stub(
+      $,
+      "multiSelect",
+      returnsNext([
+        Promise.resolve([0]), // remove the missing worktree
+        Promise.resolve([0]), // remove the feat branch
+      ]),
+    );
+
+    await cleanup($, [repo]);
+
+    expect(multiSelectStub.calls[0]?.args[0]).toMatchObject({
+      message: "Which worktrees do you want to clean up?",
+      options: [
+        { selected: true, text: expect.stringMatching(/project-a-wt .+\(missing\).+$/) },
+      ],
+    });
+    expect(await $`git -C ${repo} worktree list`.text()).toMatch(/^[^ ]+project-a .+\[main\]$/gm);
+    expect(await $`git -C ${repo} branch`.lines()).toEqual(["* main"]);
+  });
 });

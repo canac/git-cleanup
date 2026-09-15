@@ -2,40 +2,57 @@ import type { $Type } from "@david/dax";
 import { firstNotNullishOf, mapNotNullish } from "@std/collections";
 import { isNotNull, stripPrefix } from "./lib.ts";
 
-interface RemovableWorktree {
+interface Worktree {
   path: string;
+  locked: boolean;
+  missing: boolean;
+}
+
+interface RemovableWorktree extends Worktree {
   ignored: boolean;
   dirty: boolean;
 }
 
 /**
- * Given an array of worktree paths, filter the list of worktrees to ones whose checked out branch
- * has been deleted upstream and indicate whether the worktree was manually ignored from cleanup
- * during a past run.
+ * Given an array of worktree, filter the list of worktrees to ones whose checked out branch has
+ * been deleted upstream or whose directory is missing, and indicate whether the worktree was
+ * manually ignored from cleanup during a past run.
  */
 export const getRemovableWorktrees = async (
   $: $Type,
-  worktrees: string[],
+  worktrees: Worktree[],
 ): Promise<RemovableWorktree[]> => {
-  const removableWorktrees = await Promise.all(worktrees.map(async (path) => {
-    // If the worktree's current branch is deleted upstream, its entry will be [gone] *
-    const deletedPromise = $`git -C ${path} branch --format '%(upstream:track) %(HEAD)'`.lines()
-      .then((lines) => lines.some((line) => line === "[gone] *"));
-    const ignoredPromise = $`git -C ${path} config get --worktree cleanup.ignore`
-      // Suppress errors if worktreeConfig is not enabled
-      .quiet("stderr")
-      .noThrow()
-      .text().then((ignore) => ignore === "true");
-    const dirtyPromise = $`git -C ${path} status --porcelain`.text()
-      .then((changedFiles) => changedFiles.length > 0);
+  const removableWorktrees = await Promise.all(worktrees.map(async ({ path, locked, missing }) => {
+    if (missing) {
+      return { path, locked, missing, ignored: false, dirty: false };
+    }
 
-    if (!await deletedPromise) {
-      // If the worktree's current branch wasn't deleted upstream, return null so it will be filtered out
+    const branch = await $`git -C ${path} branch --format '%(upstream:track) %(HEAD)'`
+      .quiet()
+      .noThrow();
+    if (branch.code !== 0) {
+      // If the worktree's git metadata is unreadable return null to filter it out because git
+      // cannot remove it anyway
       return null;
     }
 
-    const [ignored, dirty] = await Promise.all([ignoredPromise, dirtyPromise]);
-    return { path, ignored, dirty };
+    // If the worktree's current branch is deleted upstream, its entry will be [gone] *
+    const deleted = branch.stdout.split("\n").some((line) => line === "[gone] *");
+    if (!deleted) {
+      // If the worktree's current branch wasn't deleted upstream, return null to filter it out
+      return null;
+    }
+
+    const [ignored, dirty] = await Promise.all([
+      $`git -C ${path} config get --worktree cleanup.ignore`
+        // Suppress errors if worktreeConfig is not enabled
+        .quiet("stderr")
+        .noThrow()
+        .text().then((ignore) => ignore === "true"),
+      $`git -C ${path} status --porcelain`.text()
+        .then((changedFiles) => changedFiles.length > 0),
+    ]);
+    return { path, locked, missing, ignored, dirty };
   }));
 
   return removableWorktrees.filter(isNotNull);
@@ -48,11 +65,21 @@ export const getRemovableWorktrees = async (
 export const getWorktrees = async (
   $: $Type,
   dir: string,
-): Promise<{ main: string; worktrees: string[] } | null> => {
-  const lines = await $`git -C ${dir} worktree list --porcelain`.quiet("stderr").noThrow().lines();
+): Promise<{ main: string; worktrees: Worktree[] } | null> => {
+  const output = await $`git -C ${dir} worktree list --porcelain`.quiet("stderr").noThrow().text();
+  const entries = mapNotNullish(output.split("\n\n"), (section) => {
+    const lines = section.split("\n");
+    const path = firstNotNullishOf(lines, (line) => stripPrefix(line, "worktree "));
+    return path === undefined ? null : {
+      path,
+      locked: lines.some((line) => line.startsWith("locked")),
+      missing: lines.some((line) => line.startsWith("prunable")),
+    };
+  });
+
   // The first entry is always the main worktree
-  const [main, ...worktrees] = mapNotNullish(lines, (line) => stripPrefix(line, "worktree "));
-  return main === undefined ? null : { main, worktrees };
+  const [main, ...worktrees] = entries;
+  return main === undefined ? null : { main: main.path, worktrees };
 };
 
 /**
@@ -64,7 +91,8 @@ export const deleteWorktrees = async ($: $Type, dir: string, paths: string[]): P
   }
 
   await Promise.all(
-    paths.map((path) => $`git -C ${dir} worktree remove ${path} --force`.printCommand()),
+    // The second --force overrides a lock
+    paths.map((path) => $`git -C ${dir} worktree remove ${path} --force --force`.printCommand()),
   );
 };
 

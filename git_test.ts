@@ -88,6 +88,16 @@ branch refs/heads/worktree-2
 worktree /dev/worktree-3
 HEAD 3333333333333333333333333333333333333333
 detached
+
+worktree /dev/worktree-4
+HEAD 4444444444444444444444444444444444444444
+branch refs/heads/worktree-4
+locked reason
+
+worktree /dev/worktree-5
+HEAD 5555555555555555555555555555555555555555
+branch refs/heads/worktree-5
+prunable gitdir file points to non-existent location
 `;
 
 const dir = "/dev/project";
@@ -99,7 +109,13 @@ describe("getWorktrees", () => {
     ]);
     expect(await getWorktrees($, dir)).toEqual({
       main: "/dev/project",
-      worktrees: ["/dev/worktree-1", "/dev/worktree-2", "/dev/worktree-3"],
+      worktrees: [
+        { path: "/dev/worktree-1", locked: false, missing: false },
+        { path: "/dev/worktree-2", locked: false, missing: false },
+        { path: "/dev/worktree-3", locked: false, missing: false },
+        { path: "/dev/worktree-4", locked: true, missing: false },
+        { path: "/dev/worktree-5", locked: false, missing: true },
+      ],
     });
   });
 
@@ -114,8 +130,8 @@ describe("getWorktrees", () => {
 describe("deleteWorktrees", () => {
   it("deletes the worktrees", async () => {
     using $ = mock$([
-      ["-C", "/dev/main", "worktree", "remove", "/dev/worktree-1", "--force"],
-      ["-C", "/dev/main", "worktree", "remove", "/dev/worktree-2", "--force"],
+      ["-C", "/dev/main", "worktree", "remove", "/dev/worktree-1", "--force", "--force"],
+      ["-C", "/dev/main", "worktree", "remove", "/dev/worktree-2", "--force", "--force"],
     ]);
     await deleteWorktrees($, "/dev/main", ["/dev/worktree-1", "/dev/worktree-2"]);
   });
@@ -146,43 +162,69 @@ describe("getRemovableWorktrees", () => {
   it("returns an array of merged worktrees with their ignored state", async () => {
     using $ = mock$(
       [
-        { args: ["-C", "/dev/worktree-1", "status", "--porcelain"], output: " M file.txt" },
-        { args: ["-C", "/dev/worktree-2", "status", "--porcelain"], output: "" },
-        { args: ["-C", "/dev/worktree-3", "status", "--porcelain"], output: "" },
         {
           args: ["-C", "/dev/worktree-1", "branch", "--format", "%(upstream:track) %(HEAD)"],
           output: "[gone] *", // current branch is deleted upstream
-        },
-        {
-          args: ["-C", "/dev/worktree-1", "config", "get", "--worktree", "cleanup.ignore"],
-          output: "true",
         },
         {
           args: ["-C", "/dev/worktree-2", "branch", "--format", "%(upstream:track) %(HEAD)"],
           output: "[gone] *", // current branch is deleted upstream
         },
         {
-          args: ["-C", "/dev/worktree-2", "config", "get", "--worktree", "cleanup.ignore"],
-          output: "false", // a different branch is deleted upstream
-        },
-        {
           args: ["-C", "/dev/worktree-3", "branch", "--format", "%(upstream:track) %(HEAD)"],
           output: " *\n[gone]",
         },
+        { args: ["-C", "/dev/worktree-1", "status", "--porcelain"], output: " M file.txt" },
+        { args: ["-C", "/dev/worktree-2", "status", "--porcelain"], output: "" },
         {
-          args: ["-C", "/dev/worktree-3", "config", "get", "--worktree", "cleanup.ignore"],
-          error: true, // config key does not exist
+          args: ["-C", "/dev/worktree-1", "config", "get", "--worktree", "cleanup.ignore"],
+          output: "true",
+        },
+        {
+          args: ["-C", "/dev/worktree-2", "config", "get", "--worktree", "cleanup.ignore"],
+          output: "false", // a different branch is deleted upstream
         },
       ],
     );
 
     expect(
-      await getRemovableWorktrees($, ["/dev/worktree-1", "/dev/worktree-2", "/dev/worktree-3"]),
+      await getRemovableWorktrees($, [
+        { path: "/dev/worktree-1", locked: false, missing: false },
+        { path: "/dev/worktree-2", locked: false, missing: false },
+        { path: "/dev/worktree-3", locked: false, missing: false },
+      ]),
     )
       .toEqual([
-        { ignored: true, path: "/dev/worktree-1", dirty: true },
-        { ignored: false, path: "/dev/worktree-2", dirty: false },
+        { ignored: true, path: "/dev/worktree-1", dirty: true, missing: false, locked: false },
+        { ignored: false, path: "/dev/worktree-2", dirty: false, missing: false, locked: false },
       ]);
+  });
+
+  it("returns missing worktrees", async () => {
+    using $ = mock$([]);
+
+    expect(
+      await getRemovableWorktrees($, [
+        { path: "/dev/worktree-1", locked: false, missing: true },
+        { path: "/dev/worktree-2", locked: true, missing: true },
+      ]),
+    ).toEqual([
+      { path: "/dev/worktree-1", ignored: false, dirty: false, missing: true, locked: false },
+      { path: "/dev/worktree-2", ignored: false, dirty: false, missing: true, locked: true },
+    ]);
+  });
+
+  it("skips worktrees whose git metadata is unreadable", async () => {
+    using $ = mock$([
+      {
+        args: ["-C", "/dev/worktree-1", "branch", "--format", "%(upstream:track) %(HEAD)"],
+        error: true,
+      },
+    ]);
+
+    expect(
+      await getRemovableWorktrees($, [{ path: "/dev/worktree-1", locked: false, missing: false }]),
+    ).toEqual([]);
   });
 
   it("returns an array of merged branches, backup branches of merged branches, and orphaned backup branches with their ignored state", async () => {
@@ -284,6 +326,8 @@ describe("getBranchWorktrees", () => {
         ["main", "/dev/project"],
         ["worktree-1", "/dev/worktree-1"],
         ["worktree-2", "/dev/worktree-2"],
+        ["worktree-4", "/dev/worktree-4"],
+        ["worktree-5", "/dev/worktree-5"],
       ]),
     );
   });

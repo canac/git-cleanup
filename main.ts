@@ -1,4 +1,4 @@
-import { red } from "@std/fmt/colors";
+import { red, yellow } from "@std/fmt/colors";
 import { basename, resolve } from "@std/path";
 import $, { type $Type } from "@david/dax";
 import {
@@ -11,6 +11,7 @@ import {
   setIgnoredBranches,
 } from "./git.ts";
 import { prompt } from "./prompt.ts";
+import { isNotNull } from "./lib.ts";
 import { distinctBy } from "@std/collections";
 
 type RemovableWorktree = Awaited<ReturnType<typeof getRemovableWorktrees>>[number];
@@ -59,15 +60,22 @@ const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => 
       repo,
       worktree,
       text: worktree.path,
-      selected: !worktree.ignored,
+      selected: !worktree.ignored && !worktree.locked,
       dirty: worktree.dirty,
+      missing: worktree.missing,
+      locked: worktree.locked,
     }))
   );
   const { selected, deselected } = await prompt(
     $,
     "Which worktrees do you want to clean up?",
     options,
-    ({ text, dirty }) => dirty ? `${text} ${red("(dirty)")}` : text,
+    ({ text, dirty, missing }) =>
+      [
+        text,
+        missing ? yellow("(missing)") : null,
+        dirty ? red("(dirty)") : null,
+      ].filter(isNotNull).join(" "),
   );
 
   // Move to a directory that won't be deleted to avoid errors when running commands in a
@@ -81,7 +89,7 @@ const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => 
       .filter((option) => option.repo === repo)
       .map(({ worktree }) => worktree.path);
     const deselectedWorktrees = deselected
-      .filter((option) => option.repo === repo)
+      .filter((option) => option.repo === repo && !option.worktree.missing)
       .map(({ worktree }) => worktree.path);
     await Promise.all([
       deleteWorktrees($, repo.main, selectedWorktrees),
