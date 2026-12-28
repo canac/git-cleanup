@@ -10,6 +10,7 @@ const keys = {
   space: [" ", { name: "space" }],
   enter: ["\r", { name: "return" }],
   ctrlA: ["\x01", { name: "a", ctrl: true, sequence: "\x01" }],
+  ctrlD: ["\x04", { name: "d", ctrl: true, sequence: "\x04" }],
   escape: [undefined, { name: "escape", sequence: "\x1b" }],
 } as const;
 
@@ -172,6 +173,13 @@ describe("MultiSelect", () => {
     await prompt.press("down");
     expect(prompt.rawOutput()).toContain(bold("two"));
     await prompt.press("enter");
+  });
+
+  it("cancels on ctrl+d", async () => {
+    const prompt = start([choice("one", { selected: true })]);
+    await prompt.press("ctrlD");
+    expect(prompt.settled()).toBe(true);
+    expect(isCancel(await prompt.result)).toBe(true);
   });
 
   it("cancels on escape", async () => {

@@ -79,6 +79,10 @@ export class MultiSelect extends Prompt<number[]> {
       if (key.ctrl && key.name === "a") {
         this.#toggleShowAll();
       }
+      // Readline closes itself on ctrl+d, so the prompt would never get another key
+      if (key.ctrl && key.name === "d") {
+        this.state = "cancel";
+      }
     });
     this.on("cursor", (action) => {
       const visible = this.#visible();

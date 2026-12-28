@@ -1,7 +1,7 @@
 import { isCancel } from "@clack/prompts";
 import { type Choice, MultiSelect, type MultiSelectParams } from "./multi_select.ts";
 
-/** Thrown when the user cancels a prompt with ctrl+c or escape */
+/** Thrown when the user cancels a prompt with ctrl+c, ctrl+d, or escape */
 export class PromptCancelled extends Error {
   constructor() {
     super("Prompt cancelled");
