@@ -85,11 +85,12 @@ const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => 
     "Which worktrees do you want to clean up?",
     "No removable worktrees.",
     options,
-    ({ worktree: { path, missing, dirty, suggested, detached, operation, age } }) =>
+    ({ worktree: { path, missing, locked, dirty, suggested, detached, operation, age } }) =>
       [
         path,
         missing ? yellow("(missing)") : null,
         suggested && age !== null && age > MAX_AGE_DAYS ? dim(`(${age} days old)`) : null,
+        locked ? yellow("(locked)") : null,
         operation ? red(`(${operation})`) : detached ? yellow("(detached)") : null,
         dirty ? red("(dirty)") : null,
         !missing && dirty === undefined ? dim("(checking…)") : null,

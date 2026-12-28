@@ -281,7 +281,7 @@ describe("cleanup worktree labels E2E", () => {
     const rows = choices.map(({ text, extra }) => [stripAnsiCode(text).split("/").at(-1), extra]);
     expect(rows.toSorted()).toEqual([
       ["idle (detached)", false],
-      ["kept (detached)", true],
+      ["kept (locked) (detached)", true],
       ["rebase (rebasing)", true],
     ]);
   });
