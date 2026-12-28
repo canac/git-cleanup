@@ -1,5 +1,6 @@
 import { $ } from "@david/dax";
 import { expect } from "@std/expect";
+import { stripAnsiCode } from "@std/fmt/colors";
 import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { returnsNext, stub } from "@std/testing/mock";
 import { cleanup } from "../main.ts";
@@ -99,8 +100,12 @@ describe("cleanup E2E", () => {
         },
         { selected: true, extra: false, text: expect.stringMatching(/cleanup-2$/) },
         { selected: true, extra: false, text: expect.stringMatching(/cleanup-3$/) },
+        {
+          selected: false,
+          extra: false,
+          text: expect.stringMatching(/cleanup-5 .+\(detached\).+$/),
+        },
         { selected: false, extra: true, text: expect.stringMatching(/cleanup-4$/) },
-        { selected: false, extra: true, text: expect.stringMatching(/cleanup-5$/) },
       ],
     });
     expect(await describePrompt(multiSelectStub.calls[1]!.args[0])).toEqual({
@@ -140,10 +145,18 @@ describe("cleanup E2E", () => {
     expect(await describePrompt(multiSelectStub.calls[2]!.args[0])).toMatchObject({
       message: "Which worktrees do you want to clean up?",
       choices: [
-        { selected: false, extra: true, text: expect.stringMatching(/cleanup-1 .+\(dirty\).+$/) },
         { selected: false, extra: false, text: expect.stringMatching(/cleanup-3$/) },
+        {
+          selected: false,
+          extra: false,
+          text: expect.stringMatching(/cleanup-1 .+\(detached\).+\(dirty\).+$/),
+        },
+        {
+          selected: false,
+          extra: false,
+          text: expect.stringMatching(/cleanup-5 .+\(detached\).+$/),
+        },
         { selected: false, extra: true, text: expect.stringMatching(/cleanup-4$/) },
-        { selected: false, extra: true, text: expect.stringMatching(/cleanup-5$/) },
       ],
     });
     expect(await describePrompt(multiSelectStub.calls[3]!.args[0])).toEqual({
@@ -205,6 +218,74 @@ const setupRepoWithWorktree = async (
 
   return { repo, worktree };
 };
+
+describe("cleanup suggestions E2E", () => {
+  it("does not ignore old worktrees that were left unselected", async () => {
+    const dir = await Deno.makeTempDir();
+    const remote = `${dir}/remote`;
+    const repo = `${dir}/project`;
+    const worktree = `${dir}/old-wt`;
+    await $`git init --initial-branch main ${remote}`;
+    await $`git -C ${remote} commit --allow-empty -m Root`;
+    await $`git clone ${remote} ${repo}`;
+    await $`git -C ${repo} worktree add ${worktree} -b old`;
+    await $`git -C ${worktree} push --set-upstream origin old`;
+    const created = new Date(Date.now() - 100.5 * 86_400_000);
+    await Deno.utime(`${worktree}/.git`, created, created);
+
+    using multiSelectStub = stub(
+      ui,
+      "multiSelect",
+      returnsNext(Array.from({ length: 4 }, () => Promise.resolve([]))),
+    );
+    await cleanup($, [repo]);
+    expect(await describePrompt(multiSelectStub.calls[0]!.args[0])).toMatchObject({
+      choices: [
+        {
+          selected: false,
+          extra: false,
+          text: expect.stringMatching(/old-wt .+\(100 days old\).+$/),
+        },
+      ],
+    });
+
+    await $`git -C ${remote} branch -D old`;
+    await cleanup($, [repo]);
+    expect(await describePrompt(multiSelectStub.calls[2]!.args[0])).toMatchObject({
+      choices: [{ selected: true, extra: false, text: expect.stringMatching(/old-wt$/) }],
+    });
+  });
+});
+
+describe("cleanup worktree labels E2E", () => {
+  it("labels worktrees by state and hides unsafe ones", async () => {
+    const dir = await Deno.makeTempDir();
+    const repo = `${dir}/project`;
+    await $`git init --initial-branch main ${repo}`;
+    await $`git -C ${repo} commit --allow-empty -m Root`;
+    await $`git -C ${repo} worktree add -d ${dir}/idle`;
+    await $`git -C ${repo} worktree add -d ${dir}/kept`;
+    await $`git -C ${repo} worktree lock ${dir}/kept`;
+    await $`git -C ${repo} worktree add ${dir}/rebase -b rebase`;
+    await $`git -C ${dir}/rebase commit --allow-empty -m Change`;
+    await $`git -C ${dir}/rebase rebase --force-rebase -x false main`.noThrow();
+
+    using multiSelectStub = stub(
+      ui,
+      "multiSelect",
+      returnsNext([Promise.resolve([]), Promise.resolve([])]),
+    );
+    await cleanup($, [repo]);
+
+    const { choices } = await describePrompt(multiSelectStub.calls[0]!.args[0]);
+    const rows = choices.map(({ text, extra }) => [stripAnsiCode(text).split("/").at(-1), extra]);
+    expect(rows.toSorted()).toEqual([
+      ["idle (detached)", false],
+      ["kept (detached)", true],
+      ["rebase (rebasing)", true],
+    ]);
+  });
+});
 
 describe("cleanup multi-repo E2E", () => {
   it("prompts once for all branches across repos and ignores non-repo directories", async () => {

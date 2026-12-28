@@ -2,17 +2,22 @@ import { type $Type, build$, CommandBuilder } from "@david/dax";
 import { equal } from "@std/assert";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
+import { stub } from "@std/testing/mock";
+import { join } from "@std/path";
 import {
+  compareWorktrees,
   deleteBranches,
   deleteWorktrees,
   getBranches,
   getBranchWorktrees,
   getIgnoredBranches,
+  getWorktreeAge,
   getWorktrees,
   getWorktreeStates,
   ignoreWorktrees,
   isDirty,
   setIgnoredBranches,
+  type WorktreeState,
 } from "./git.ts";
 
 interface ExpectedCall {
@@ -111,11 +116,11 @@ describe("getWorktrees", () => {
     expect(await getWorktrees($, dir)).toEqual({
       main: "/dev/project",
       worktrees: [
-        { path: "/dev/worktree-1", locked: false, missing: false },
-        { path: "/dev/worktree-2", locked: false, missing: false },
-        { path: "/dev/worktree-3", locked: false, missing: false },
-        { path: "/dev/worktree-4", locked: true, missing: false },
-        { path: "/dev/worktree-5", locked: false, missing: true },
+        { path: "/dev/worktree-1", detached: false, locked: false, missing: false },
+        { path: "/dev/worktree-2", detached: false, locked: false, missing: false },
+        { path: "/dev/worktree-3", detached: true, locked: false, missing: false },
+        { path: "/dev/worktree-4", detached: false, locked: true, missing: false },
+        { path: "/dev/worktree-5", detached: false, locked: false, missing: true },
       ],
     });
   });
@@ -159,7 +164,161 @@ describe("ignoreWorktrees", () => {
   });
 });
 
+const day = 86_400_000;
+
+/** Stub the creation time of worktrees' .git files, given each worktree's age in days */
+const stubAges = (ages: Record<string, number>) => {
+  const files = new Map(
+    Object.entries(ages).map((
+      [path, age],
+    ) => [join(path, ".git"), new Date(Date.now() - age * day)]),
+  );
+  return stub(Deno, "stat", (path) => {
+    const birthtime = files.get(path.toString());
+    return birthtime
+      ? Promise.resolve({ birthtime, mtime: new Date() } as Deno.FileInfo)
+      : Promise.reject(new Deno.errors.NotFound());
+  });
+};
+
+describe("getWorktreeAge", () => {
+  it("returns the days since the worktree was created", async () => {
+    using _stat = stubAges({ "/dev/worktree-1": 12.5 });
+    expect(await getWorktreeAge("/dev/worktree-1")).toBe(12);
+  });
+
+  it("falls back to the modified time", async () => {
+    using _stat = stub(Deno, "stat", () =>
+      Promise.resolve(
+        { birthtime: null, mtime: new Date(Date.now() - 5 * day) } as Deno.FileInfo,
+      ));
+    expect(await getWorktreeAge("/dev/worktree-1")).toBe(5);
+  });
+
+  it("returns null when the .git file cannot be read", async () => {
+    using _stat = stubAges({});
+    expect(await getWorktreeAge("/dev/worktree-1")).toBeNull();
+  });
+});
+
+describe("compareWorktrees", () => {
+  it("sorts removable, then suggested from oldest to newest, then the rest", () => {
+    const state = (path: string, overrides: Partial<WorktreeState>): WorktreeState => ({
+      path,
+      detached: false,
+      locked: false,
+      missing: false,
+      removable: false,
+      ignored: false,
+      operation: null,
+      suggested: false,
+      age: null,
+      ...overrides,
+    });
+    const sorted = [
+      state("hidden-new", { age: 1 }),
+      state("suggested-unknown", { suggested: true }),
+      state("suggested-new", { suggested: true, age: 5 }),
+      state("removable-1", { removable: true }),
+      state("hidden-old", { age: 200 }),
+      state("suggested-old", { suggested: true, age: 100 }),
+      state("removable-2", { removable: true }),
+    ].toSorted(compareWorktrees);
+
+    expect(sorted.map(({ path }) => path)).toEqual([
+      "removable-1",
+      "removable-2",
+      "suggested-old",
+      "suggested-new",
+      "suggested-unknown",
+      "hidden-new",
+      "hidden-old",
+    ]);
+  });
+});
+
 describe("getWorktreeStates", () => {
+  it("suggests unlocked worktrees that are old or detached", async () => {
+    using _stat = stubAges({
+      "/dev/old": 91,
+      "/dev/recent": 90,
+      "/dev/detached": 1,
+      "/dev/old-locked": 91,
+      "/dev/detached-locked": 1,
+      "/dev/old-gone": 91,
+    });
+    const branch = (path: string, output = " *") => ({
+      args: ["-C", path, "branch", "--format", "%(upstream:track) %(HEAD)"],
+      output,
+    });
+    const gitDir = (path: string) => ({
+      args: ["-C", path, "rev-parse", "--absolute-git-dir"],
+      output: `${path}-git`,
+    });
+    using $ = mock$([
+      branch("/dev/old"),
+      branch("/dev/recent"),
+      branch("/dev/detached"),
+      branch("/dev/old-locked"),
+      branch("/dev/detached-locked"),
+      branch("/dev/old-gone", "[gone] *"),
+      gitDir("/dev/detached"),
+      gitDir("/dev/detached-locked"),
+      ["-C", "/dev/old-gone", "config", "get", "--worktree", "cleanup.ignore"],
+    ]);
+
+    const states = await getWorktreeStates($, [
+      { path: "/dev/old", detached: false, locked: false, missing: false },
+      { path: "/dev/recent", detached: false, locked: false, missing: false },
+      { path: "/dev/detached", detached: true, locked: false, missing: false },
+      { path: "/dev/old-locked", detached: false, locked: true, missing: false },
+      { path: "/dev/detached-locked", detached: true, locked: true, missing: false },
+      { path: "/dev/old-gone", detached: false, locked: false, missing: false },
+    ]);
+    expect(states.map(({ path, removable, suggested }) => [path, removable, suggested])).toEqual([
+      ["/dev/old", false, true],
+      ["/dev/recent", false, false],
+      ["/dev/detached", false, true],
+      ["/dev/old-locked", false, false],
+      ["/dev/detached-locked", false, false],
+      ["/dev/old-gone", true, false],
+    ]);
+  });
+
+  for (
+    const [file, operation] of [
+      ["rebase-merge", "rebasing"],
+      ["rebase-apply", "rebasing"],
+      ["BISECT_LOG", "bisecting"],
+    ] as const
+  ) {
+    it(`does not suggest a worktree with ${file}`, async () => {
+      using _stat = stub(
+        Deno,
+        "stat",
+        (path) =>
+          path === `/dev/git-dir/${file}`
+            ? Promise.resolve({} as Deno.FileInfo)
+            : Promise.reject(new Deno.errors.NotFound()),
+      );
+      using $ = mock$([
+        {
+          args: ["-C", "/dev/worktree-1", "branch", "--format", "%(upstream:track) %(HEAD)"],
+          output: " *",
+        },
+        {
+          args: ["-C", "/dev/worktree-1", "rev-parse", "--absolute-git-dir"],
+          output: "/dev/git-dir",
+        },
+      ]);
+      expect(
+        await getWorktreeStates($, [
+          { path: "/dev/worktree-1", detached: true, locked: false, missing: false },
+        ]),
+      ).toMatchObject([{ operation, suggested: false }]);
+    });
+  }
+
   it("returns every worktree with its removable and ignored state", async () => {
     using $ = mock$(
       [
@@ -188,20 +347,44 @@ describe("getWorktreeStates", () => {
 
     expect(
       await getWorktreeStates($, [
-        { path: "/dev/worktree-1", locked: false, missing: false },
-        { path: "/dev/worktree-2", locked: false, missing: false },
-        { path: "/dev/worktree-3", locked: false, missing: false },
+        { path: "/dev/worktree-1", detached: false, locked: false, missing: false },
+        { path: "/dev/worktree-2", detached: false, locked: false, missing: false },
+        { path: "/dev/worktree-3", detached: false, locked: false, missing: false },
       ]),
     )
       .toEqual([
-        { path: "/dev/worktree-1", removable: true, ignored: true, missing: false, locked: false },
-        { path: "/dev/worktree-2", removable: true, ignored: false, missing: false, locked: false },
+        {
+          path: "/dev/worktree-1",
+          removable: true,
+          ignored: true,
+          missing: false,
+          locked: false,
+          detached: false,
+          operation: null,
+          suggested: false,
+          age: null,
+        },
+        {
+          path: "/dev/worktree-2",
+          removable: true,
+          ignored: false,
+          missing: false,
+          locked: false,
+          detached: false,
+          operation: null,
+          suggested: false,
+          age: null,
+        },
         {
           path: "/dev/worktree-3",
           removable: false,
           ignored: false,
           missing: false,
           locked: false,
+          detached: false,
+          operation: null,
+          suggested: false,
+          age: null,
         },
       ]);
   });
@@ -211,12 +394,32 @@ describe("getWorktreeStates", () => {
 
     expect(
       await getWorktreeStates($, [
-        { path: "/dev/worktree-1", locked: false, missing: true },
-        { path: "/dev/worktree-2", locked: true, missing: true },
+        { path: "/dev/worktree-1", detached: false, locked: false, missing: true },
+        { path: "/dev/worktree-2", detached: false, locked: true, missing: true },
       ]),
     ).toEqual([
-      { path: "/dev/worktree-1", removable: true, ignored: false, missing: true, locked: false },
-      { path: "/dev/worktree-2", removable: true, ignored: false, missing: true, locked: true },
+      {
+        path: "/dev/worktree-1",
+        removable: true,
+        ignored: false,
+        missing: true,
+        locked: false,
+        detached: false,
+        operation: null,
+        suggested: false,
+        age: null,
+      },
+      {
+        path: "/dev/worktree-2",
+        removable: true,
+        ignored: false,
+        missing: true,
+        locked: true,
+        detached: false,
+        operation: null,
+        suggested: false,
+        age: null,
+      },
     ]);
   });
 
@@ -229,7 +432,12 @@ describe("getWorktreeStates", () => {
     ]);
 
     expect(
-      await getWorktreeStates($, [{ path: "/dev/worktree-1", locked: false, missing: false }]),
+      await getWorktreeStates($, [{
+        path: "/dev/worktree-1",
+        detached: false,
+        locked: false,
+        missing: false,
+      }]),
     ).toEqual([]);
   });
 });

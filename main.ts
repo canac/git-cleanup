@@ -3,6 +3,7 @@ import { basename, resolve } from "@std/path";
 import $, { type $Type } from "@david/dax";
 import {
   type BranchState,
+  compareWorktrees,
   deleteBranches,
   deleteWorktrees,
   getBranches,
@@ -10,6 +11,7 @@ import {
   getWorktreeStates,
   ignoreWorktrees,
   isDirty,
+  MAX_AGE_DAYS,
   setIgnoredBranches,
   type WorktreeState,
 } from "./git.ts";
@@ -66,7 +68,8 @@ const probeRepo = async ($: $Type, path: string): Promise<RepoState | null> => {
 
 /**
  * Prompt for the worktrees across all repos, delete the selected ones, and ignore any
- * worktrees manually deselected so that they will start out unselected next time.
+ * worktrees manually deselected so that they will start out unselected next time. Suggested
+ * worktrees start out unselected, so leaving them that way does not ignore them.
  */
 const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => {
   const options = repos.flatMap((repo) =>
@@ -74,18 +77,20 @@ const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => 
       repo,
       worktree,
       selected: worktree.removable && !worktree.ignored && !worktree.locked,
-      extra: !worktree.removable,
+      extra: !worktree.removable && !worktree.suggested,
       warning: worktree.status,
     }))
-  );
+  ).toSorted((a, b) => compareWorktrees(a.worktree, b.worktree));
   const { selected, deselected } = await prompt(
     "Which worktrees do you want to clean up?",
     "No removable worktrees.",
     options,
-    ({ worktree: { path, missing, dirty } }) =>
+    ({ worktree: { path, missing, dirty, suggested, detached, operation, age } }) =>
       [
         path,
         missing ? yellow("(missing)") : null,
+        suggested && age !== null && age > MAX_AGE_DAYS ? dim(`(${age} days old)`) : null,
+        operation ? red(`(${operation})`) : detached ? yellow("(detached)") : null,
         dirty ? red("(dirty)") : null,
         !missing && dirty === undefined ? dim("(checking…)") : null,
       ].filter(isNotNull).join(" "),

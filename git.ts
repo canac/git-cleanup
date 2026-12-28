@@ -1,24 +1,74 @@
 import type { $Type } from "@david/dax";
 import { firstNotNullishOf, mapNotNullish } from "@std/collections";
+import { join } from "@std/path";
 import { isNotNull, stripPrefix } from "./lib.ts";
+
+/** Worktrees older than this many days are suggested for removal */
+export const MAX_AGE_DAYS = 90;
 
 interface Worktree {
   path: string;
+  /** Whether the worktree has a detached HEAD */
+  detached: boolean;
   locked: boolean;
   missing: boolean;
 }
+
+export type Operation = "rebasing" | "bisecting";
 
 export interface WorktreeState extends Worktree {
   /** Whether the worktree's branch was deleted upstream or its directory is missing */
   removable: boolean;
   /** Whether a removable worktree was manually ignored from cleanup during a past run */
   ignored: boolean;
+  /** The git operation that a detached worktree is in the middle of */
+  operation: Operation | null;
+  /** Whether a worktree that isn't removable is worth suggesting because it is old or detached */
+  suggested: boolean;
+  /** Days since the worktree was created, or null if it is removable or its age is unknown */
+  age: number | null;
 }
 
 /**
+ * Return how many full days ago a worktree was created, or null if that cannot be determined.
+ */
+export const getWorktreeAge = async (path: string): Promise<number | null> => {
+  try {
+    // Git writes a linked worktree's .git file once, when it creates the worktree
+    const { birthtime, mtime } = await Deno.stat(join(path, ".git"));
+    // Moving or repairing a worktree can update mtime, and some filesystems lack birthtime
+    const times = [birthtime, mtime].filter(isNotNull).map((time) => time.getTime());
+    return times.length === 0 ? null : Math.floor((Date.now() - Math.min(...times)) / 86_400_000);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Return the unfinished git operation that detached a worktree's HEAD, or null if there is none.
+ */
+const getOperation = async ($: $Type, path: string): Promise<Operation | null> => {
+  const gitDir = await $`git -C ${path} rev-parse --absolute-git-dir`.quiet().text();
+  const exists = (name: string) => Deno.stat(join(gitDir, name)).then(() => true, () => false);
+  const [rebaseMerge, rebaseApply, bisect] = await Promise.all(
+    ["rebase-merge", "rebase-apply", "BISECT_LOG"].map(exists),
+  );
+  return rebaseMerge || rebaseApply ? "rebasing" : bisect ? "bisecting" : null;
+};
+
+/**
+ * Sort removable worktrees first, then suggested worktrees from oldest to newest, then the rest.
+ */
+export const compareWorktrees = (a: WorktreeState, b: WorktreeState): number => {
+  const rank = ({ removable, suggested }: WorktreeState) => removable ? 0 : suggested ? 1 : 2;
+  return rank(a) - rank(b) || (a.suggested ? (b.age ?? 0) - (a.age ?? 0) : 0);
+};
+
+/**
  * Classify each worktree as removable (its checked out branch has been deleted upstream or its
- * directory is missing) or not. Worktrees whose git metadata is unreadable are left out because git
- * cannot remove them anyway.
+ * directory is missing), suggested (it is old or detached, and not locked or in the middle of a git
+ * operation), or neither. Worktrees whose git metadata is unreadable are left out because git cannot
+ * remove them anyway.
  */
 export const getWorktreeStates = async (
   $: $Type,
@@ -26,7 +76,14 @@ export const getWorktreeStates = async (
 ): Promise<WorktreeState[]> => {
   const states = await Promise.all(worktrees.map(async (worktree) => {
     if (worktree.missing) {
-      return { ...worktree, removable: true, ignored: false };
+      return {
+        ...worktree,
+        removable: true,
+        ignored: false,
+        operation: null,
+        suggested: false,
+        age: null,
+      };
     }
 
     const branch = await $`git -C ${worktree.path} branch --format '%(upstream:track) %(HEAD)'`
@@ -44,7 +101,11 @@ export const getWorktreeStates = async (
         .quiet("stderr")
         .noThrow()
         .text().then((ignore) => ignore === "true");
-    return { ...worktree, removable, ignored };
+    const operation = worktree.detached ? await getOperation($, worktree.path) : null;
+    const age = removable ? null : await getWorktreeAge(worktree.path);
+    const suggested = !removable && !worktree.locked && operation === null &&
+      (worktree.detached || (age !== null && age > MAX_AGE_DAYS));
+    return { ...worktree, removable, ignored, operation, suggested, age };
   }));
 
   return states.filter(isNotNull);
@@ -74,6 +135,7 @@ export const getWorktrees = async (
     const path = firstNotNullishOf(lines, (line) => stripPrefix(line, "worktree "));
     return path === undefined ? null : {
       path,
+      detached: lines.includes("detached"),
       locked: lines.some((line) => line.startsWith("locked")),
       missing: lines.some((line) => line.startsWith("prunable")),
     };

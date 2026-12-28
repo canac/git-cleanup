@@ -194,7 +194,7 @@ export class MultiSelect extends Prompt<number[]> {
     }
 
     const visible = this.#visible();
-    const hint = this.#showAll ? "ctrl+a hide unmerged" : "ctrl+a show all";
+    const hint = this.#showAll ? "ctrl+a show fewer" : "ctrl+a show all";
     const footer = [
       ...(this.#note ? [`${INDENT}${yellow(this.#note)}`] : []),
       `${INDENT}${dim(`↑/↓ to navigate · space: select · enter: confirm · ${hint}`)}`,

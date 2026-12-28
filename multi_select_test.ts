@@ -77,7 +77,7 @@ describe("MultiSelect", () => {
 
     await prompt.press("ctrlA");
     expect(prompt.output()).toContain("unmerged");
-    expect(prompt.output()).toContain("ctrl+a hide unmerged");
+    expect(prompt.output()).toContain("ctrl+a show fewer");
 
     await prompt.press("down", "space", "enter");
     expect(await prompt.result).toEqual([1]);
