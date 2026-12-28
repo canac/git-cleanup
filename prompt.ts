@@ -8,10 +8,21 @@ export class PromptCancelled extends Error {
   }
 }
 
+/** Thrown instead of prompting when there is no terminal for the user to answer from */
+export class NotInteractive extends Error {
+  constructor() {
+    super("git-cleanup must be run in an interactive terminal");
+  }
+}
+
 /** The interactive pieces, kept on an object so tests can stub them */
 export const ui = {
   /** Show a multi-select prompt and resolve to the indexes of the checked choices */
   multiSelect: async (params: MultiSelectParams): Promise<number[]> => {
+    // Piped input could otherwise accept the preselected choices
+    if (!Deno.stdin.isTerminal() || !Deno.stdout.isTerminal()) {
+      throw new NotInteractive();
+    }
     const result = await new MultiSelect(params).prompt();
     if (isCancel(result)) {
       throw new PromptCancelled();

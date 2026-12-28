@@ -1,13 +1,24 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { returnsNext, stub } from "@std/testing/mock";
-import { prompt, type PromptOption, ui } from "./prompt.ts";
+import { NotInteractive, prompt, type PromptOption, ui } from "./prompt.ts";
 
 interface Option extends PromptOption {
   text: string;
 }
 
 const getText = (option: Option) => option.text;
+
+describe("ui.multiSelect", () => {
+  for (const [name, stream] of [["stdin", Deno.stdin], ["stdout", Deno.stdout]] as const) {
+    it(`refuses to prompt when ${name} is not a terminal`, async () => {
+      using _stdin = stub(Deno.stdin, "isTerminal", () => stream !== Deno.stdin);
+      using _stdout = stub(Deno.stdout, "isTerminal", () => stream !== Deno.stdout);
+      await expect(ui.multiSelect({ message: "Pick", empty: "None.", choices: [] })).rejects
+        .toThrow(NotInteractive);
+    });
+  }
+});
 
 describe("prompt", () => {
   it("returns selected, unselected, and deselected options", async () => {

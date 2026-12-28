@@ -15,7 +15,7 @@ import {
   setIgnoredBranches,
   type WorktreeState,
 } from "./git.ts";
-import { prompt, PromptCancelled } from "./prompt.ts";
+import { NotInteractive, prompt, PromptCancelled } from "./prompt.ts";
 import { isNotNull } from "./lib.ts";
 import { distinctBy } from "@std/collections";
 
@@ -182,6 +182,10 @@ if (import.meta.main) {
     if (error instanceof PromptCancelled) {
       console.error(red("Cancelled"));
       Deno.exit(130);
+    }
+    if (error instanceof NotInteractive) {
+      console.error(red(error.message));
+      Deno.exit(1);
     }
     throw error;
   }
