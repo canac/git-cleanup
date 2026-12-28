@@ -287,6 +287,16 @@ describe("cleanup worktree labels E2E", () => {
   });
 });
 
+describe("cleanup empty repo E2E", () => {
+  it("skips the branch prompt in a repo with no commits", async () => {
+    const repo = await Deno.makeTempDir();
+    await $`git init ${repo}`;
+    using multiSelectStub = stub(ui, "multiSelect");
+    await cleanup($, [repo]);
+    expect(multiSelectStub.calls.length).toBe(0);
+  });
+});
+
 describe("cleanup multi-repo E2E", () => {
   it("prompts once for all branches across repos and ignores non-repo directories", async () => {
     const [repoA, repoB, notARepo] = await Promise.all([

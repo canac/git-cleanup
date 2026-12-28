@@ -196,7 +196,8 @@ export const getBranches = async ($: $Type, dir: string): Promise<BranchState[]>
     getIgnoredBranches($, dir).then((branches) => new Set(branches)),
   ]);
 
-  const entries = branchLines.map((line) => {
+  // A repo without any branches outputs a single empty line
+  const entries = branchLines.filter((line) => line.length > 0).map((line) => {
     // %(HEAD) is "*" for the branch checked out in `dir` and " " otherwise
     const head = line.startsWith("*");
     const [name = "", ...track] = line.slice(1).split(" ");
