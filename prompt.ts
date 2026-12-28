@@ -1,6 +1,28 @@
-import type { $Type, MultiSelectOption } from "@david/dax";
+import { isCancel } from "@clack/prompts";
+import { type Choice, MultiSelect, type MultiSelectParams } from "./multi_select.ts";
 
-interface PromptResult<Option extends MultiSelectOption> {
+/** Thrown when the user cancels a prompt with ctrl+c or escape */
+export class PromptCancelled extends Error {
+  constructor() {
+    super("Prompt cancelled");
+  }
+}
+
+/** The interactive pieces, kept on an object so tests can stub them */
+export const ui = {
+  /** Show a multi-select prompt and resolve to the indexes of the checked choices */
+  multiSelect: async (params: MultiSelectParams): Promise<number[]> => {
+    const result = await new MultiSelect(params).prompt();
+    if (isCancel(result)) {
+      throw new PromptCancelled();
+    }
+    return result ?? [];
+  },
+};
+
+export type PromptOption = Omit<Choice, "label">;
+
+interface PromptResult<Option extends PromptOption> {
   /** Options that were selected */
   selected: Option[];
 
@@ -12,25 +34,25 @@ interface PromptResult<Option extends MultiSelectOption> {
 }
 
 /**
- * Extract the text from an option.
- */
-const getText = (option: MultiSelectOption): string => option.text;
-
-/**
  * Prompt the user to select some options. Return the selected, unselected, and deselected options.
+ * Extra options are hidden until the user presses ctrl+a. `getOptionText` is called on every
+ * redraw, so the text can change while the prompt is open.
  */
-export const prompt = async <Option extends MultiSelectOption>(
-  $: $Type,
+export const prompt = async <Option extends PromptOption>(
   message: string,
+  empty: string,
   options: Option[],
-  getOptionText: (option: Option) => string = getText,
+  getOptionText: (option: Option) => string,
 ): Promise<PromptResult<Option>> => {
   const selectedIndexes = new Set(
-    options.length === 0 ? [] : await $.multiSelect({
+    options.length === 0 ? [] : await ui.multiSelect({
       message,
-      options: options.map((option) => ({
-        text: getOptionText(option),
+      empty,
+      choices: options.map((option) => ({
+        label: () => getOptionText(option),
         selected: option.selected,
+        extra: option.extra,
+        warning: option.warning,
       })),
     }),
   );
@@ -39,7 +61,7 @@ export const prompt = async <Option extends MultiSelectOption>(
     selected: options.filter((_option, index) => selectedIndexes.has(index)),
     unselected: options.filter((_option, index) => !selectedIndexes.has(index)),
     deselected: options.filter((option, index) =>
-      !selectedIndexes.has(index) && option.selected === true
+      !selectedIndexes.has(index) && option.selected === true && !option.extra
     ),
   };
 };

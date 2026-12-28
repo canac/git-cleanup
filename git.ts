@@ -8,54 +8,56 @@ interface Worktree {
   missing: boolean;
 }
 
-interface RemovableWorktree extends Worktree {
+export interface WorktreeState extends Worktree {
+  /** Whether the worktree's branch was deleted upstream or its directory is missing */
+  removable: boolean;
+  /** Whether a removable worktree was manually ignored from cleanup during a past run */
   ignored: boolean;
-  dirty: boolean;
 }
 
 /**
- * Given an array of worktree, filter the list of worktrees to ones whose checked out branch has
- * been deleted upstream or whose directory is missing, and indicate whether the worktree was
- * manually ignored from cleanup during a past run.
+ * Classify each worktree as removable (its checked out branch has been deleted upstream or its
+ * directory is missing) or not. Worktrees whose git metadata is unreadable are left out because git
+ * cannot remove them anyway.
  */
-export const getRemovableWorktrees = async (
+export const getWorktreeStates = async (
   $: $Type,
   worktrees: Worktree[],
-): Promise<RemovableWorktree[]> => {
-  const removableWorktrees = await Promise.all(worktrees.map(async ({ path, locked, missing }) => {
-    if (missing) {
-      return { path, locked, missing, ignored: false, dirty: false };
+): Promise<WorktreeState[]> => {
+  const states = await Promise.all(worktrees.map(async (worktree) => {
+    if (worktree.missing) {
+      return { ...worktree, removable: true, ignored: false };
     }
 
-    const branch = await $`git -C ${path} branch --format '%(upstream:track) %(HEAD)'`
+    const branch = await $`git -C ${worktree.path} branch --format '%(upstream:track) %(HEAD)'`
       .quiet()
       .noThrow();
     if (branch.code !== 0) {
-      // If the worktree's git metadata is unreadable return null to filter it out because git
-      // cannot remove it anyway
       return null;
     }
 
     // If the worktree's current branch is deleted upstream, its entry will be [gone] *
-    const deleted = branch.stdout.split("\n").some((line) => line === "[gone] *");
-    if (!deleted) {
-      // If the worktree's current branch wasn't deleted upstream, return null to filter it out
-      return null;
-    }
-
-    const [ignored, dirty] = await Promise.all([
-      $`git -C ${path} config get --worktree cleanup.ignore`
+    const removable = branch.stdout.split("\n").some((line) => line === "[gone] *");
+    const ignored = removable &&
+      await $`git -C ${worktree.path} config get --worktree cleanup.ignore`
         // Suppress errors if worktreeConfig is not enabled
         .quiet("stderr")
         .noThrow()
-        .text().then((ignore) => ignore === "true"),
-      $`git -C ${path} status --porcelain`.text()
-        .then((changedFiles) => changedFiles.length > 0),
-    ]);
-    return { path, locked, missing, ignored, dirty };
+        .text().then((ignore) => ignore === "true");
+    return { ...worktree, removable, ignored };
   }));
 
-  return removableWorktrees.filter(isNotNull);
+  return states.filter(isNotNull);
+};
+
+/**
+ * Return whether a worktree has uncommitted changes. A worktree whose status cannot be read counts
+ * as dirty so it is never force-removed without a warning.
+ */
+export const isDirty = async ($: $Type, path: string): Promise<boolean> => {
+  // Skip the index refresh lock so this background status never blocks other git commands
+  const status = await $`git -C ${path} --no-optional-locks status --porcelain`.quiet().noThrow();
+  return status.code !== 0 || status.stdout.length > 0;
 };
 
 /**
@@ -110,44 +112,54 @@ export const ignoreWorktrees = async ($: $Type, dir: string, paths: string[]): P
   );
 };
 
-interface RemovableBranch {
+export interface BranchState {
   name: string;
+  /**
+   * Whether the branch is merged upstream, is a backup branch of a branch merged upstream, or is an
+   * orphaned backup branch
+   */
+  removable: boolean;
+  /** Whether a removable branch was unselected during a past run */
   ignored: boolean;
 }
 
 /**
- * Return an array of the current directory's branches that can be cleaned up. Removable branches
- * are ones that are merged upstream, are backup branches of branches that are merged upstream, or
- * are orphaned backup branches.
+ * Return the repo's local branches and whether each can be cleaned up. The branch checked out in
+ * the main worktree is left out unless it is removable.
  */
-export const getRemovableBranches = async ($: $Type, dir: string): Promise<RemovableBranch[]> => {
+export const getBranches = async ($: $Type, dir: string): Promise<BranchState[]> => {
   const [branchLines, ignoredBranches] = await Promise.all([
-    $`git -C ${dir} branch --format '%(refname:short)%(upstream:track)'`.lines(),
+    // Branch names cannot contain spaces, so a space safely separates the name from its tracking info
+    $`git -C ${dir} branch --format '%(HEAD)%(refname:short) %(upstream:track)'`.lines(),
     getIgnoredBranches($, dir).then((branches) => new Set(branches)),
   ]);
 
-  const branches = branchLines
-    // Strip [gone] from the end of branch names
-    .map((branch) => branch.endsWith("[gone]") ? branch.slice(0, -6) : branch);
+  const entries = branchLines.map((line) => {
+    // %(HEAD) is "*" for the branch checked out in `dir` and " " otherwise
+    const head = line.startsWith("*");
+    const [name = "", ...track] = line.slice(1).split(" ");
+    return { name, head, gone: track.join(" ") === "[gone]" };
+  });
+  const branches = entries.map(({ name }) => name);
+  const mergedBranches = entries.filter(({ gone }) => gone).map(({ name }) => name);
 
-  const mergedBranches = branchLines
-    .filter((branch) => branch.endsWith("[gone]"))
-    .map((branch) => branch.slice(0, -6));
-
-  return branches.filter((branch) => {
+  const isRemovable = (branch: string): boolean => {
     // A branch can be deleted if it was deleted upstream or if it is a backup branch of a branch
     // deleted upstream
-    const merged = mergedBranches.some((mergedBranch) =>
-      branch === mergedBranch || /^(.+)-backup\d*$/.exec(branch)?.[1] === mergedBranch
-    );
-    if (merged) {
-      return true;
-    }
-
-    // A branch can be deleted if it is an orphaned backup branch
     const parentBranch = /^(.+)-backup\d*$/.exec(branch)?.[1];
-    return parentBranch && !branches.includes(parentBranch);
-  }).map((branch) => ({ name: branch, ignored: ignoredBranches.has(branch) }));
+    const merged = mergedBranches.some((mergedBranch) =>
+      branch === mergedBranch || parentBranch === mergedBranch
+    );
+    // A branch can also be deleted if it is an orphaned backup branch
+    return merged || (parentBranch !== undefined && !branches.includes(parentBranch));
+  };
+
+  return mapNotNullish(entries, ({ name, head }) => {
+    const removable = isRemovable(name);
+    return head && !removable
+      ? null
+      : { name, removable, ignored: removable && ignoredBranches.has(name) };
+  });
 };
 
 /**

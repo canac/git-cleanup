@@ -1,71 +1,70 @@
-import { build$, CommandBuilder, type MultiSelectOption } from "@david/dax";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { returnsNext, stub } from "@std/testing/mock";
-import { prompt } from "./prompt.ts";
+import { prompt, type PromptOption, ui } from "./prompt.ts";
 
-const make$ = () => build$({ commandBuilder: new CommandBuilder().clearEnv() });
+interface Option extends PromptOption {
+  text: string;
+}
+
+const getText = (option: Option) => option.text;
 
 describe("prompt", () => {
   it("returns selected, unselected, and deselected options", async () => {
-    const options: MultiSelectOption[] = [
-      { text: "Option 1", selected: true },
-      { text: "Option 2", selected: true },
-      { text: "Option 3", selected: false },
-      { text: "Option 4", selected: false },
+    const options: Option[] = [
+      { text: "Option 1", selected: true, extra: false },
+      { text: "Option 2", selected: true, extra: false },
+      { text: "Option 3", selected: false, extra: false },
+      { text: "Option 4", selected: false, extra: false },
     ];
 
-    const $ = make$();
-    $.multiSelect = () => Promise.resolve([0, 3]);
+    using _multiSelect = stub(ui, "multiSelect", returnsNext([Promise.resolve([0, 3])]));
 
-    expect(await prompt($, "Select options", options)).toEqual({
+    expect(await prompt("Select options", "None.", options, getText)).toEqual({
       selected: [options[0], options[3]],
       unselected: [options[1], options[2]],
       deselected: [options[1]],
     });
   });
 
-  it("returns empty arrays when no options are provided", async () => {
-    const $ = make$();
-    $.multiSelect = () => {
-      throw new Error("Unexpected call to multiSelect");
-    };
+  it("never reports extra options as deselected", async () => {
+    const options: Option[] = [{ text: "Extra", selected: true, extra: true }];
 
-    expect(await prompt($, "Select options", [])).toEqual({
+    using _multiSelect = stub(ui, "multiSelect", returnsNext([Promise.resolve([])]));
+
+    expect(await prompt("Select options", "None.", options, getText)).toEqual({
       selected: [],
-      unselected: [],
+      unselected: [options[0]],
       deselected: [],
     });
   });
 
-  it("transforms option text", async () => {
-    const options: MultiSelectOption[] = [
-      { text: "Option 1", selected: false },
-      { text: "Option 2", selected: false },
-      { text: "Option 3", selected: false },
+  it("returns empty arrays when no options are provided", async () => {
+    using multiSelect = stub(ui, "multiSelect");
+
+    expect(await prompt("Select options", "None.", [], getText)).toEqual({
+      selected: [],
+      unselected: [],
+      deselected: [],
+    });
+    expect(multiSelect.calls.length).toBe(0);
+  });
+
+  it("passes live option text and extra state to the prompt", async () => {
+    const options: Option[] = [
+      { text: "Option 1", selected: false, extra: false },
+      { text: "Option 2", selected: false, extra: true },
     ];
 
-    const $ = make$();
-    const multiSelectStub = stub(
-      $,
-      "multiSelect",
-      returnsNext([Promise.resolve([0, 2])]),
-    );
+    using multiSelect = stub(ui, "multiSelect", returnsNext([Promise.resolve([0])]));
+    await prompt("Select options", "None.", options, (option) => option.text.toUpperCase());
 
-    expect(await prompt($, "Select options", options, (option) => option.text.toUpperCase()))
-      .toEqual({
-        selected: [options[0], options[2]],
-        unselected: [options[1]],
-        deselected: [],
-      });
-
-    expect(multiSelectStub.calls.length).toBe(1);
-    expect(multiSelectStub.calls[0]?.args[0]).toMatchObject({
-      options: [
-        { text: "OPTION 1" },
-        { text: "OPTION 2" },
-        { text: "OPTION 3" },
-      ],
-    });
+    const choices = multiSelect.calls[0]?.args[0].choices ?? [];
+    expect(choices.map((choice) => [choice.label(), choice.extra])).toEqual([
+      ["OPTION 1", false],
+      ["OPTION 2", true],
+    ]);
+    options[0]!.text = "Changed";
+    expect(choices[0]?.label()).toBe("CHANGED");
   });
 });

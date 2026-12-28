@@ -3,6 +3,19 @@ import { expect } from "@std/expect";
 import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { returnsNext, stub } from "@std/testing/mock";
 import { cleanup } from "../main.ts";
+import type { MultiSelectParams } from "../multi_select.ts";
+import { ui } from "../prompt.ts";
+
+/**
+ * Summarize a prompt's choices once every `git status` has finished, so labels are final.
+ */
+const describePrompt = async ({ message, choices }: MultiSelectParams) => {
+  await Promise.all(choices.map((choice) => choice.warning));
+  return {
+    message,
+    choices: choices.map(({ label, selected, extra }) => ({ text: label(), selected, extra })),
+  };
+};
 
 let cwd: string;
 // The temp root and the local main worktree, captured so post-run assertions can target the repo
@@ -64,11 +77,11 @@ afterEach(() => {
 describe("cleanup E2E", () => {
   it("runs cleanup", async () => {
     using multiSelectStub = stub(
-      $,
+      ui,
       "multiSelect",
       returnsNext([
         Promise.resolve([1]), // remove cleanup-2
-        Promise.resolve([0, 1, 2, 3, 6]), // skip cleanup-test-2 and cleanup-test-3
+        Promise.resolve([0, 1, 2, 3, 7]), // skip cleanup-test-2, cleanup-test-3, and cleanup-test-4
         Promise.resolve([]),
         Promise.resolve([]),
       ]),
@@ -76,24 +89,31 @@ describe("cleanup E2E", () => {
     await cleanup($, ["."]);
 
     expect(multiSelectStub.calls.length).toBe(2);
-    expect(multiSelectStub.calls[0]?.args[0]).toMatchObject({
+    expect(await describePrompt(multiSelectStub.calls[0]!.args[0])).toMatchObject({
       message: "Which worktrees do you want to clean up?",
-      options: [
-        { selected: true, text: expect.stringMatching(/cleanup-1 .+\(dirty\).+$/) },
-        { selected: true, text: expect.stringMatching(/cleanup-2$/) },
-        { selected: true, text: expect.stringMatching(/cleanup-3$/) },
+      choices: [
+        {
+          selected: true,
+          extra: false,
+          text: expect.stringMatching(/cleanup-1 .+\(dirty\).+$/),
+        },
+        { selected: true, extra: false, text: expect.stringMatching(/cleanup-2$/) },
+        { selected: true, extra: false, text: expect.stringMatching(/cleanup-3$/) },
+        { selected: false, extra: true, text: expect.stringMatching(/cleanup-4$/) },
+        { selected: false, extra: true, text: expect.stringMatching(/cleanup-5$/) },
       ],
     });
-    expect(multiSelectStub.calls[1]?.args[0]).toEqual({
+    expect(await describePrompt(multiSelectStub.calls[1]!.args[0])).toEqual({
       message: "Which branches do you want to clean up?",
-      options: [
-        { selected: true, text: "cleanup-test-1" },
-        { selected: true, text: "cleanup-test-1-backup" },
-        { selected: false, text: "cleanup-test-1-backup2" },
-        { selected: true, text: "cleanup-test-1-backup3" },
-        { selected: true, text: "cleanup-test-2" },
-        { selected: true, text: "cleanup-test-3" },
-        { selected: true, text: "orphan-backup3" },
+      choices: [
+        { selected: true, extra: false, text: "cleanup-test-1" },
+        { selected: true, extra: false, text: "cleanup-test-1-backup" },
+        { selected: false, extra: false, text: "cleanup-test-1-backup2" },
+        { selected: true, extra: false, text: "cleanup-test-1-backup3" },
+        { selected: true, extra: false, text: "cleanup-test-2" },
+        { selected: true, extra: false, text: "cleanup-test-3" },
+        { selected: false, extra: true, text: "cleanup-test-4" },
+        { selected: true, extra: false, text: "orphan-backup3" },
       ],
     });
 
@@ -117,17 +137,21 @@ describe("cleanup E2E", () => {
 
     // Test that the deselected worktrees start out as deselected the next time
     expect(multiSelectStub.calls.length).toBe(4);
-    expect(multiSelectStub.calls[2]?.args[0]).toMatchObject({
+    expect(await describePrompt(multiSelectStub.calls[2]!.args[0])).toMatchObject({
       message: "Which worktrees do you want to clean up?",
-      options: [
-        { selected: false, text: expect.stringMatching(/cleanup-3$/) },
+      choices: [
+        { selected: false, extra: true, text: expect.stringMatching(/cleanup-1 .+\(dirty\).+$/) },
+        { selected: false, extra: false, text: expect.stringMatching(/cleanup-3$/) },
+        { selected: false, extra: true, text: expect.stringMatching(/cleanup-4$/) },
+        { selected: false, extra: true, text: expect.stringMatching(/cleanup-5$/) },
       ],
     });
-    expect(multiSelectStub.calls[3]?.args[0]).toEqual({
+    expect(await describePrompt(multiSelectStub.calls[3]!.args[0])).toEqual({
       message: "Which branches do you want to clean up?",
-      options: [
-        { selected: false, text: "cleanup-test-2" },
-        { selected: false, text: "cleanup-test-3" },
+      choices: [
+        { selected: false, extra: false, text: "cleanup-test-2" },
+        { selected: false, extra: false, text: "cleanup-test-3" },
+        { selected: false, extra: true, text: "cleanup-test-4" },
       ],
     });
   });
@@ -191,7 +215,7 @@ describe("cleanup multi-repo E2E", () => {
     ]);
 
     using multiSelectStub = stub(
-      $,
+      ui,
       "multiSelect",
       returnsNext([
         Promise.resolve([0, 1]), // remove both repos' feature branches
@@ -200,13 +224,14 @@ describe("cleanup multi-repo E2E", () => {
 
     await cleanup($, [repoA, repoB, notARepo]);
 
-    expect(multiSelectStub.calls.map((call) => call.args)).toEqual([[{
+    expect(multiSelectStub.calls.length).toBe(1);
+    expect(await describePrompt(multiSelectStub.calls[0]!.args[0])).toEqual({
       message: "Which branches do you want to clean up?",
-      options: [
-        { selected: true, text: "project-a: feature" },
-        { selected: true, text: "project-b: feature" },
+      choices: [
+        { selected: true, extra: false, text: "project-a: feature" },
+        { selected: true, extra: false, text: "project-b: feature" },
       ],
-    }]]);
+    });
     expect((await $`git -C ${repoA} branch`.lines()).toSorted()).toEqual(["* main"]);
     expect((await $`git -C ${repoB} branch`.lines()).toSorted()).toEqual(["* main"]);
   });
@@ -218,7 +243,7 @@ describe("cleanup multi-repo E2E", () => {
     ]);
 
     using multiSelectStub = stub(
-      $,
+      ui,
       "multiSelect",
       returnsNext([
         Promise.resolve([0, 1]), // remove both repos' worktrees
@@ -228,9 +253,9 @@ describe("cleanup multi-repo E2E", () => {
 
     await cleanup($, [a.repo, b.repo]);
 
-    expect(multiSelectStub.calls[0]?.args[0]).toMatchObject({
+    expect(await describePrompt(multiSelectStub.calls[0]!.args[0])).toMatchObject({
       message: "Which worktrees do you want to clean up?",
-      options: [
+      choices: [
         { selected: true, text: expect.stringMatching(/project-a-wt$/) },
         { selected: true, text: expect.stringMatching(/project-b-wt$/) },
       ],
@@ -244,7 +269,7 @@ describe("cleanup multi-repo E2E", () => {
     await Deno.remove(worktree, { recursive: true });
 
     using multiSelectStub = stub(
-      $,
+      ui,
       "multiSelect",
       returnsNext([
         Promise.resolve([0]), // remove the missing worktree
@@ -254,9 +279,9 @@ describe("cleanup multi-repo E2E", () => {
 
     await cleanup($, [repo]);
 
-    expect(multiSelectStub.calls[0]?.args[0]).toMatchObject({
+    expect(await describePrompt(multiSelectStub.calls[0]!.args[0])).toMatchObject({
       message: "Which worktrees do you want to clean up?",
-      options: [
+      choices: [
         { selected: true, text: expect.stringMatching(/project-a-wt .+\(missing\).+$/) },
       ],
     });

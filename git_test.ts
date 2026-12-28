@@ -5,12 +5,13 @@ import { describe, it } from "@std/testing/bdd";
 import {
   deleteBranches,
   deleteWorktrees,
+  getBranches,
   getBranchWorktrees,
   getIgnoredBranches,
-  getRemovableBranches,
-  getRemovableWorktrees,
   getWorktrees,
+  getWorktreeStates,
   ignoreWorktrees,
+  isDirty,
   setIgnoredBranches,
 } from "./git.ts";
 
@@ -158,8 +159,8 @@ describe("ignoreWorktrees", () => {
   });
 });
 
-describe("getRemovableWorktrees", () => {
-  it("returns an array of merged worktrees with their ignored state", async () => {
+describe("getWorktreeStates", () => {
+  it("returns every worktree with its removable and ignored state", async () => {
     using $ = mock$(
       [
         {
@@ -172,45 +173,50 @@ describe("getRemovableWorktrees", () => {
         },
         {
           args: ["-C", "/dev/worktree-3", "branch", "--format", "%(upstream:track) %(HEAD)"],
-          output: " *\n[gone]",
+          output: " *\n[gone]", // a different branch is deleted upstream
         },
-        { args: ["-C", "/dev/worktree-1", "status", "--porcelain"], output: " M file.txt" },
-        { args: ["-C", "/dev/worktree-2", "status", "--porcelain"], output: "" },
         {
           args: ["-C", "/dev/worktree-1", "config", "get", "--worktree", "cleanup.ignore"],
           output: "true",
         },
         {
           args: ["-C", "/dev/worktree-2", "config", "get", "--worktree", "cleanup.ignore"],
-          output: "false", // a different branch is deleted upstream
+          output: "false",
         },
       ],
     );
 
     expect(
-      await getRemovableWorktrees($, [
+      await getWorktreeStates($, [
         { path: "/dev/worktree-1", locked: false, missing: false },
         { path: "/dev/worktree-2", locked: false, missing: false },
         { path: "/dev/worktree-3", locked: false, missing: false },
       ]),
     )
       .toEqual([
-        { ignored: true, path: "/dev/worktree-1", dirty: true, missing: false, locked: false },
-        { ignored: false, path: "/dev/worktree-2", dirty: false, missing: false, locked: false },
+        { path: "/dev/worktree-1", removable: true, ignored: true, missing: false, locked: false },
+        { path: "/dev/worktree-2", removable: true, ignored: false, missing: false, locked: false },
+        {
+          path: "/dev/worktree-3",
+          removable: false,
+          ignored: false,
+          missing: false,
+          locked: false,
+        },
       ]);
   });
 
-  it("returns missing worktrees", async () => {
+  it("treats missing worktrees as removable", async () => {
     using $ = mock$([]);
 
     expect(
-      await getRemovableWorktrees($, [
+      await getWorktreeStates($, [
         { path: "/dev/worktree-1", locked: false, missing: true },
         { path: "/dev/worktree-2", locked: true, missing: true },
       ]),
     ).toEqual([
-      { path: "/dev/worktree-1", ignored: false, dirty: false, missing: true, locked: false },
-      { path: "/dev/worktree-2", ignored: false, dirty: false, missing: true, locked: true },
+      { path: "/dev/worktree-1", removable: true, ignored: false, missing: true, locked: false },
+      { path: "/dev/worktree-2", removable: true, ignored: false, missing: true, locked: true },
     ]);
   });
 
@@ -223,37 +229,99 @@ describe("getRemovableWorktrees", () => {
     ]);
 
     expect(
-      await getRemovableWorktrees($, [{ path: "/dev/worktree-1", locked: false, missing: false }]),
+      await getWorktreeStates($, [{ path: "/dev/worktree-1", locked: false, missing: false }]),
     ).toEqual([]);
   });
+});
 
-  it("returns an array of merged branches, backup branches of merged branches, and orphaned backup branches with their ignored state", async () => {
+describe("isDirty", () => {
+  it("returns true when the worktree has changes", async () => {
+    using $ = mock$([{
+      args: ["-C", "/dev/worktree-1", "--no-optional-locks", "status", "--porcelain"],
+      output: " M file.txt",
+    }]);
+    expect(await isDirty($, "/dev/worktree-1")).toBe(true);
+  });
+
+  it("returns false when the worktree is clean", async () => {
+    using $ = mock$([["-C", "/dev/worktree-1", "--no-optional-locks", "status", "--porcelain"]]);
+    expect(await isDirty($, "/dev/worktree-1")).toBe(false);
+  });
+
+  it("returns true when git status fails", async () => {
+    using $ = mock$([{
+      args: ["-C", "/dev/worktree-1", "--no-optional-locks", "status", "--porcelain"],
+      error: true,
+    }]);
+    expect(await isDirty($, "/dev/worktree-1")).toBe(true);
+  });
+});
+
+describe("getBranches", () => {
+  it("returns every branch with its removable and ignored state", async () => {
     using $ = mock$([{
       args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"],
-      output: "deleted-upstream-backup orphaned-backup2",
+      output: "deleted-upstream-backup orphaned-backup2 unmerged",
     }, {
-      args: ["-C", dir, "branch", "--format", "%(refname:short)%(upstream:track)"],
-      output: `main
-deleted-upstream[gone]
-deleted-upstream-backup
-deleted-upstream-backup-branch
-deleted-upstream-backup2
-deleted-upstream-2[gone]
-main-backup
-main-backup2
-orphaned-backup
-orphaned-backup-branch
-orphaned-backup2
+      args: ["-C", dir, "branch", "--format", "%(HEAD)%(refname:short) %(upstream:track)"],
+      output: `*main
+ deleted-upstream [gone]
+ deleted-upstream-backup
+ deleted-upstream-backup-branch
+ deleted-upstream-backup2
+ deleted-upstream-2 [gone]
+ main-backup
+ main-backup2
+ orphaned-backup
+ orphaned-backup-branch
+ orphaned-backup2
+ unmerged
 `,
     }]);
 
-    expect(await getRemovableBranches($, dir)).toEqual([
-      { name: "deleted-upstream", ignored: false },
-      { name: "deleted-upstream-backup", ignored: true },
-      { name: "deleted-upstream-backup2", ignored: false },
-      { name: "deleted-upstream-2", ignored: false },
-      { name: "orphaned-backup", ignored: false },
-      { name: "orphaned-backup2", ignored: true },
+    expect(await getBranches($, dir)).toEqual([
+      { name: "deleted-upstream", removable: true, ignored: false },
+      { name: "deleted-upstream-backup", removable: true, ignored: true },
+      { name: "deleted-upstream-backup-branch", removable: false, ignored: false },
+      { name: "deleted-upstream-backup2", removable: true, ignored: false },
+      { name: "deleted-upstream-2", removable: true, ignored: false },
+      { name: "main-backup", removable: false, ignored: false },
+      { name: "main-backup2", removable: false, ignored: false },
+      { name: "orphaned-backup", removable: true, ignored: false },
+      { name: "orphaned-backup-branch", removable: false, ignored: false },
+      { name: "orphaned-backup2", removable: true, ignored: true },
+      { name: "unmerged", removable: false, ignored: false },
+    ]);
+  });
+
+  it("keeps the checked out branch only when it is removable", async () => {
+    using $ = mock$([
+      { args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"], error: true },
+      {
+        args: ["-C", dir, "branch", "--format", "%(HEAD)%(refname:short) %(upstream:track)"],
+        output: " main \n*feature [gone]\n",
+      },
+    ]);
+
+    expect(await getBranches($, dir)).toEqual([
+      { name: "main", removable: false, ignored: false },
+      { name: "feature", removable: true, ignored: false },
+    ]);
+  });
+
+  it("strips ahead and behind tracking info from branch names", async () => {
+    using $ = mock$([
+      { args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"], error: true },
+      {
+        args: ["-C", dir, "branch", "--format", "%(HEAD)%(refname:short) %(upstream:track)"],
+        output: "*main \n staging [behind 1364]\n ahead [ahead 2]\n both [ahead 1, behind 2]\n",
+      },
+    ]);
+
+    expect(await getBranches($, dir)).toEqual([
+      { name: "staging", removable: false, ignored: false },
+      { name: "ahead", removable: false, ignored: false },
+      { name: "both", removable: false, ignored: false },
     ]);
   });
 });
