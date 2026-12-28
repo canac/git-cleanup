@@ -2,7 +2,7 @@ import { $ } from "@david/dax";
 import { expect } from "@std/expect";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
-import { returnsNext, stub } from "@std/testing/mock";
+import { stub } from "@std/testing/mock";
 import { cleanup } from "../main.ts";
 import type { MultiSelectParams } from "../multi_select.ts";
 import { ui } from "../prompt.ts";
@@ -15,6 +15,22 @@ const describePrompt = async ({ message, choices }: MultiSelectParams) => {
   return {
     message,
     choices: choices.map(({ label, selected, extra }) => ({ text: label(), selected, extra })),
+  };
+};
+
+/**
+ * Answer each prompt in turn, waiting for every `git status` first like the real prompt does for
+ * checked choices, so that worktrees are never deleted while their status is being read.
+ */
+const answers = (...results: number[][]) => {
+  const remaining = results.values();
+  return async ({ choices }: MultiSelectParams): Promise<number[]> => {
+    await Promise.all(choices.map((choice) => choice.warning));
+    const { done, value } = remaining.next();
+    if (done) {
+      throw new Error("Unexpected prompt");
+    }
+    return value;
   };
 };
 
@@ -80,12 +96,12 @@ describe("cleanup E2E", () => {
     using multiSelectStub = stub(
       ui,
       "multiSelect",
-      returnsNext([
-        Promise.resolve([1]), // remove cleanup-2
-        Promise.resolve([0, 1, 2, 3, 7]), // skip cleanup-test-2, cleanup-test-3, and cleanup-test-4
-        Promise.resolve([]),
-        Promise.resolve([]),
-      ]),
+      answers(
+        [1], // remove cleanup-2
+        [0, 1, 2, 3, 7], // skip cleanup-test-2, cleanup-test-3, and cleanup-test-4
+        [],
+        [],
+      ),
     );
     await cleanup($, ["."]);
 
@@ -236,7 +252,7 @@ describe("cleanup suggestions E2E", () => {
     using multiSelectStub = stub(
       ui,
       "multiSelect",
-      returnsNext(Array.from({ length: 4 }, () => Promise.resolve([]))),
+      answers([], [], [], []),
     );
     await cleanup($, [repo]);
     expect(await describePrompt(multiSelectStub.calls[0]!.args[0])).toMatchObject({
@@ -273,7 +289,7 @@ describe("cleanup worktree labels E2E", () => {
     using multiSelectStub = stub(
       ui,
       "multiSelect",
-      returnsNext([Promise.resolve([]), Promise.resolve([])]),
+      answers([], []),
     );
     await cleanup($, [repo]);
 
@@ -308,9 +324,9 @@ describe("cleanup multi-repo E2E", () => {
     using multiSelectStub = stub(
       ui,
       "multiSelect",
-      returnsNext([
-        Promise.resolve([0, 1]), // remove both repos' feature branches
-      ]),
+      answers(
+        [0, 1], // remove both repos' feature branches
+      ),
     );
 
     await cleanup($, [repoA, repoB, notARepo]);
@@ -336,10 +352,10 @@ describe("cleanup multi-repo E2E", () => {
     using multiSelectStub = stub(
       ui,
       "multiSelect",
-      returnsNext([
-        Promise.resolve([0, 1]), // remove both repos' worktrees
-        Promise.resolve([]), // keep both repos' feature branches
-      ]),
+      answers(
+        [0, 1], // remove both repos' worktrees
+        [], // keep both repos' feature branches
+      ),
     );
 
     await cleanup($, [a.repo, b.repo]);
@@ -362,10 +378,10 @@ describe("cleanup multi-repo E2E", () => {
     using multiSelectStub = stub(
       ui,
       "multiSelect",
-      returnsNext([
-        Promise.resolve([0]), // remove the missing worktree
-        Promise.resolve([0]), // remove the feat branch
-      ]),
+      answers(
+        [0], // remove the missing worktree
+        [0], // remove the feat branch
+      ),
     );
 
     await cleanup($, [repo]);
