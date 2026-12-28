@@ -14,6 +14,13 @@ interface Worktree {
   missing: boolean;
 }
 
+export interface Repo {
+  /** Absolute path of the repo's main worktree */
+  main: string;
+  /** The repo's linked worktrees */
+  worktrees: Worktree[];
+}
+
 export type Operation = "rebasing" | "bisecting";
 
 export interface WorktreeState extends Worktree {
@@ -133,7 +140,7 @@ export const isDirty = async ($: $Type, path: string): Promise<boolean> => {
 export const getWorktrees = async (
   $: $Type,
   dir: string,
-): Promise<{ main: string; worktrees: Worktree[] } | null> => {
+): Promise<Repo | null> => {
   const output = await $`git -C ${dir} worktree list --porcelain`.quiet("stderr").noThrow().text();
   const entries = mapNotNullish(output.split("\n\n"), (section) => {
     const lines = section.split("\n");

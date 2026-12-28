@@ -12,6 +12,7 @@ import {
   ignoreWorktrees,
   isDirty,
   MAX_AGE_DAYS,
+  type Repo,
   setIgnoredBranches,
   type WorktreeState,
 } from "./git.ts";
@@ -35,21 +36,27 @@ interface RepoState {
 }
 
 /**
- * Gather the worktrees of the repo containing `path`, or null if `path` is not inside a git repo.
- * Each worktree's `git status` keeps running in the background after this returns.
+ * Fetch the latest upstream branches, warning on failure because stale branches can still be cleaned
+ * up offline.
  */
-const probeRepo = async ($: $Type, path: string): Promise<RepoState | null> => {
-  // List the repo's worktrees up front and target the main worktree for all repo-level commands. The
-  // main worktree is never a cleanup option, so it always exists even if `path` itself is a worktree
-  // being removed.
-  const repo = await getWorktrees($, path);
-  if (repo === null) {
-    return null;
+const fetchRepo = async ($: $Type, main: string): Promise<void> => {
+  const { code, stderr } = await $`git -C ${main} fetch --prune`.stderr("piped").noThrow();
+  if (code !== 0) {
+    const warning = `Could not fetch ${basename(main)}, so its branches may be out of date`;
+    console.error(`${yellow(warning)}\n${dim(stderr.trim())}`);
   }
-  const { main, worktrees: worktreePaths } = repo;
+};
 
-  // Fetch the latest upstream branches before deciding which worktrees and branches are removable
-  await $`git -C ${main} fetch --prune`.noThrow();
+/**
+ * Gather the worktrees of a repo. Each worktree's `git status` keeps running in the background after
+ * this returns.
+ */
+const probeRepo = async (
+  $: $Type,
+  { main, worktrees: worktreePaths }: Repo,
+): Promise<RepoState> => {
+  // Fetch before deciding which worktrees and branches are removable
+  await fetchRepo($, main);
 
   const worktreeStates = await getWorktreeStates($, worktreePaths);
   const worktrees = worktreeStates.map((state): WorktreeEntry => {
@@ -161,13 +168,16 @@ const cleanupBranches = async (
  * branch prompt.
  */
 export const cleanup = async ($: $Type, paths: string[]): Promise<void> => {
-  // Resolve to absolute paths because cleanup changes the working directory to avoid errors after
-  // removing the current directory
-  const repos = distinctBy(
-    (await Promise.all(paths.map((path) => probeRepo($, resolve(path)))))
-      .filter((repo) => repo !== null),
+  // Cleanup changes the working directory and may remove a passed path, so resolve each path and
+  // target its repo's main worktree, which is never a cleanup option
+  const found = distinctBy(
+    (await Promise.all(paths.map((path) => getWorktrees($, resolve(path))))).filter(isNotNull),
     (repo) => repo.main,
   );
+  if (found.length > 0) {
+    console.log("Fetching…");
+  }
+  const repos = await Promise.all(found.map((repo) => probeRepo($, repo)));
 
   await cleanupWorktrees($, repos);
 

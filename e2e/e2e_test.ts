@@ -1,4 +1,4 @@
-import { $ } from "@david/dax";
+import { $, build$ } from "@david/dax";
 import { expect } from "@std/expect";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
@@ -465,5 +465,75 @@ describe("cleanup multi-repo E2E", () => {
     });
     expect(await $`git -C ${repo} worktree list`.text()).toMatch(/^[^ ]+project-a .+\[main\]$/gm);
     expect(await $`git -C ${repo} branch`.lines()).toEqual(["* main"]);
+  });
+});
+
+describe("cleanup fetch E2E", () => {
+  /** Run cleanup without removing anything, returning its warnings and git's uncaptured stderr */
+  const runCleanup = async (paths: string[]) => {
+    const decoder = new TextDecoder();
+    let stderr = "";
+    const capturing$ = build$({
+      commandBuilder: (builder) =>
+        builder.stderr({
+          writeSync: (chunk: Uint8Array) => {
+            stderr += decoder.decode(chunk);
+            return chunk.length;
+          },
+        }),
+    });
+    using logStub = stub(console, "log");
+    using errorStub = stub(console, "error");
+    using multiSelectStub = stub(ui, "multiSelect", () => Promise.resolve([]));
+    await cleanup(capturing$, paths);
+    return {
+      stderr,
+      logs: logStub.calls.map(({ args }) => args[0]),
+      warnings: errorStub.calls.map(({ args }) => stripAnsiCode(args[0])),
+      prompts: multiSelectStub.calls.map(({ args }) => args[0]),
+    };
+  };
+
+  it("hides the output of a successful fetch", async () => {
+    const repo = await setupRepo("project-a");
+    await $`git -C ${repo}/../remote branch new-upstream`;
+
+    const { stderr, logs, warnings } = await runCleanup([repo]);
+
+    expect(await $`git -C ${repo} branch --remotes`.text()).toContain("origin/new-upstream");
+    expect(stderr).toBe("");
+    expect(logs).toEqual(["Fetching…"]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("warns about only the repo that failed to fetch and still prompts", async () => {
+    const [repoA, repoB] = await Promise.all([setupRepo("project-a"), setupRepo("project-b")]);
+    await $`git -C ${repoB} remote set-url origin ${repoB}/nonexistent`;
+
+    const { stderr, warnings, prompts } = await runCleanup([repoA, repoB]);
+
+    expect(stderr).toBe("");
+    expect(warnings).toEqual([
+      expect.stringMatching(
+        /^Could not fetch project-b, so its branches may be out of date\nfatal: .*nonexistent/,
+      ),
+    ]);
+    expect(prompts.map(({ choices }) => choices.map(({ label }) => label()))).toEqual([
+      ["project-a: feature", "project-b: feature"],
+    ]);
+  });
+
+  it("fetches a repo once when given several of its worktrees", async () => {
+    const { repo, worktree } = await setupRepoWithWorktree("project-a");
+    await $`git -C ${repo} remote set-url origin ${repo}/nonexistent`;
+
+    const { warnings } = await runCleanup([repo, worktree]);
+
+    expect(warnings.length).toBe(1);
+  });
+
+  it("does not mention fetching when no path is a repo", async () => {
+    const { logs } = await runCleanup([await Deno.makeTempDir()]);
+    expect(logs).toEqual(["Nothing to clean up"]);
   });
 });
