@@ -3,7 +3,7 @@ import { basename, resolve } from "@std/path";
 import $, { type $Type } from "@david/dax";
 import {
   type BranchState,
-  compareWorktrees,
+  compareStates,
   deleteBranches,
   deleteWorktrees,
   getBranches,
@@ -32,12 +32,11 @@ interface RepoState {
   /** The main worktree's directory name */
   name: string;
   worktrees: WorktreeEntry[];
-  branches: BranchState[];
 }
 
 /**
- * Gather the worktrees and branches of the repo containing `path`, or null if `path` is not inside a
- * git repo. Each worktree's `git status` keeps running in the background after this returns.
+ * Gather the worktrees of the repo containing `path`, or null if `path` is not inside a git repo.
+ * Each worktree's `git status` keeps running in the background after this returns.
  */
 const probeRepo = async ($: $Type, path: string): Promise<RepoState | null> => {
   // List the repo's worktrees up front and target the main worktree for all repo-level commands. The
@@ -49,13 +48,10 @@ const probeRepo = async ($: $Type, path: string): Promise<RepoState | null> => {
   }
   const { main, worktrees: worktreePaths } = repo;
 
-  // Fetch the latest upstream branches before deciding what is removable
+  // Fetch the latest upstream branches before deciding which worktrees and branches are removable
   await $`git -C ${main} fetch --prune`.noThrow();
 
-  const [worktreeStates, branches] = await Promise.all([
-    getWorktreeStates($, worktreePaths),
-    getBranches($, main),
-  ]);
+  const worktreeStates = await getWorktreeStates($, worktreePaths);
   const worktrees = worktreeStates.map((state): WorktreeEntry => {
     const entry: WorktreeEntry = { ...state, dirty: undefined, status: undefined };
     if (!state.missing) {
@@ -63,7 +59,7 @@ const probeRepo = async ($: $Type, path: string): Promise<RepoState | null> => {
     }
     return entry;
   });
-  return { main, name: basename(main), worktrees, branches };
+  return { main, name: basename(main), worktrees };
 };
 
 /**
@@ -80,7 +76,7 @@ const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => 
       extra: !worktree.removable && !worktree.suggested,
       warning: worktree.status,
     }))
-  ).toSorted((a, b) => compareWorktrees(a.worktree, b.worktree));
+  ).toSorted((a, b) => compareStates(a.worktree, b.worktree));
   const { selected, deselected } = await prompt(
     "Which worktrees do you want to clean up?",
     "No removable worktrees.",
@@ -118,25 +114,33 @@ const cleanupWorktrees = async ($: $Type, repos: RepoState[]): Promise<void> => 
 };
 
 /**
- * Prompt once for the branches across all repos, then delete the selected ones and
- * remember the unselected ones so they start out unselected next time.
+ * Prompt once for the branches across all repos, then delete the selected ones and remember the
+ * unselected removable ones so they start out unselected next time. Suggested branches always start
+ * out unselected, so they are not remembered.
  */
-const cleanupBranches = async ($: $Type, repos: RepoState[]): Promise<void> => {
+const cleanupBranches = async (
+  $: $Type,
+  repos: RepoState[],
+  branches: { repo: RepoState; branch: BranchState }[],
+): Promise<void> => {
   const multiRepo = repos.length > 1;
-  const options = repos.flatMap((repo) =>
-    repo.branches.map((branch) => ({
-      repo,
-      branch,
-      selected: branch.removable && !branch.ignored,
-      extra: !branch.removable,
-    }))
-  );
+  const options = branches.map(({ repo, branch }) => ({
+    repo,
+    branch,
+    selected: branch.removable && !branch.ignored,
+    extra: !branch.removable && !branch.suggested,
+  })).toSorted((a, b) => compareStates(a.branch, b.branch));
   const { selected, unselected } = await prompt(
     "Which branches do you want to clean up?",
     "No removable branches.",
     options,
-    // Disambiguate branches by repo when cleaning up more than one
-    ({ repo, branch }) => multiRepo ? `${repo.name}: ${branch.name}` : branch.name,
+    ({ repo, branch: { name, suggested, age, unpushed } }) =>
+      [
+        // Disambiguate branches by repo when cleaning up more than one
+        multiRepo ? `${repo.name}: ${name}` : name,
+        suggested ? dim(`(${age} days old)`) : null,
+        unpushed > 0 ? red(`(${unpushed} unpushed)`) : null,
+      ].filter(isNotNull).join(" "),
   );
 
   await Promise.all(repos.map(async (repo) => {
@@ -144,7 +148,7 @@ const cleanupBranches = async ($: $Type, repos: RepoState[]): Promise<void> => {
       .filter((option) => option.repo === repo)
       .map(({ branch }) => branch.name);
     const unselectedBranches = unselected
-      .filter((option) => option.repo === repo && !option.extra)
+      .filter((option) => option.repo === repo && option.branch.removable)
       .map(({ branch }) => branch.name);
     await deleteBranches($, repo.main, selectedBranches);
     // Remember branches that were not selected so that they start out deselected next time
@@ -153,8 +157,8 @@ const cleanupBranches = async ($: $Type, repos: RepoState[]): Promise<void> => {
 };
 
 /**
- * Clean up one or more repos. Gather every worktree and branch across all repos up front, then
- * present a single combined worktree prompt and a single combined branch prompt.
+ * Clean up one or more repos. Present a single combined worktree prompt, then a single combined
+ * branch prompt.
  */
 export const cleanup = async ($: $Type, paths: string[]): Promise<void> => {
   // Resolve to absolute paths because cleanup changes the working directory to avoid errors after
@@ -165,12 +169,18 @@ export const cleanup = async ($: $Type, paths: string[]): Promise<void> => {
     (repo) => repo.main,
   );
 
-  if (repos.every(({ worktrees, branches }) => worktrees.length + branches.length === 0)) {
+  await cleanupWorktrees($, repos);
+
+  // Read branches last so that a branch whose worktree was just deleted can be suggested
+  const branches = (await Promise.all(
+    repos.map(async (repo) =>
+      (await getBranches($, repo.main)).map((branch) => ({ repo, branch }))
+    ),
+  )).flat();
+  if (branches.length === 0 && repos.every(({ worktrees }) => worktrees.length === 0)) {
     console.log("Nothing to clean up");
   }
-
-  await cleanupWorktrees($, repos);
-  await cleanupBranches($, repos);
+  await cleanupBranches($, repos, branches);
 };
 
 if (import.meta.main) {

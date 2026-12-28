@@ -3,7 +3,7 @@ import { firstNotNullishOf, mapNotNullish } from "@std/collections";
 import { join } from "@std/path";
 import { isNotNull, stripPrefix } from "./lib.ts";
 
-/** Worktrees older than this many days are suggested for removal */
+/** Worktrees and branches older than this many days are suggested for removal */
 export const MAX_AGE_DAYS = 90;
 
 interface Worktree {
@@ -29,6 +29,8 @@ export interface WorktreeState extends Worktree {
   age: number | null;
 }
 
+const daysSince = (timestamp: number): number => Math.floor((Date.now() - timestamp) / 86_400_000);
+
 /**
  * Return how many full days ago a worktree was created, or null if that cannot be determined.
  */
@@ -38,7 +40,7 @@ export const getWorktreeAge = async (path: string): Promise<number | null> => {
     const { birthtime, mtime } = await Deno.stat(join(path, ".git"));
     // Moving or repairing a worktree can update mtime, and some filesystems lack birthtime
     const times = [birthtime, mtime].filter(isNotNull).map((time) => time.getTime());
-    return times.length === 0 ? null : Math.floor((Date.now() - Math.min(...times)) / 86_400_000);
+    return times.length === 0 ? null : daysSince(Math.min(...times));
   } catch {
     return null;
   }
@@ -56,11 +58,14 @@ const getOperation = async ($: $Type, path: string): Promise<Operation | null> =
   return rebaseMerge || rebaseApply ? "rebasing" : bisect ? "bisecting" : null;
 };
 
+type SortableState = Pick<WorktreeState, "removable" | "suggested" | "age">;
+
 /**
- * Sort removable worktrees first, then suggested worktrees from oldest to newest, then the rest.
+ * Sort removable worktrees or branches first, then suggested ones from oldest to newest, then the
+ * rest.
  */
-export const compareWorktrees = (a: WorktreeState, b: WorktreeState): number => {
-  const rank = ({ removable, suggested }: WorktreeState) => removable ? 0 : suggested ? 1 : 2;
+export const compareStates = (a: SortableState, b: SortableState): number => {
+  const rank = ({ removable, suggested }: SortableState) => removable ? 0 : suggested ? 1 : 2;
   return rank(a) - rank(b) || (a.suggested ? (b.age ?? 0) - (a.age ?? 0) : 0);
 };
 
@@ -183,25 +188,81 @@ export interface BranchState {
   removable: boolean;
   /** Whether a removable branch was unselected during a past run */
   ignored: boolean;
+  /** Whether a branch that isn't removable is worth suggesting because it is old and not in use */
+  suggested: boolean;
+  /** Days since the branch's last commit */
+  age: number;
+  /** How many of a suggested branch's commits are not on any remote, or 0 if it isn't suggested */
+  unpushed: number;
 }
 
 /**
- * Return the repo's local branches and whether each can be cleaned up. The branch checked out in
- * the main worktree is left out unless it is removable.
+ * Return the name of the repo's default branch, assuming `main` if the remote's is unknown.
+ */
+const getDefaultBranch = async ($: $Type, dir: string): Promise<string> => {
+  const ref = await $`git -C ${dir} symbolic-ref --quiet refs/remotes/origin/HEAD`.noThrow().text();
+  return stripPrefix(ref, "refs/remotes/origin/") ?? "main";
+};
+
+/**
+ * Return the branches being rebased or bisected in any worktree. Git reports those worktrees as
+ * detached, but still refuses to delete the branches.
+ */
+const getOperationBranches = async ($: $Type, dir: string): Promise<Set<string>> => {
+  const repo = await getWorktrees($, dir);
+  const paths = (repo?.worktrees ?? [])
+    .filter(({ detached, missing }) => detached && !missing)
+    .map(({ path }) => path);
+  const branches = await Promise.all([dir, ...paths].map(async (path) => {
+    const gitDir = await $`git -C ${path} rev-parse --absolute-git-dir`.quiet().noThrow().text();
+    const files = await Promise.all(
+      [
+        "rebase-merge/head-name",
+        "rebase-merge/update-refs",
+        "rebase-apply/head-name",
+        "BISECT_START",
+      ]
+        .map((name) => Deno.readTextFile(join(gitDir, name)).catch(() => "")),
+    );
+    // BISECT_START has a short branch name, and the other files have full refs
+    return files.join("\n").split("\n").map((line) => stripPrefix(line, "refs/heads/") ?? line);
+  }));
+  return new Set(branches.flat());
+};
+
+/**
+ * Return how many of a branch's commits are not on any remote branch.
+ */
+const countUnpushed = async ($: $Type, dir: string, branch: string): Promise<number> =>
+  Number(await $`git -C ${dir} rev-list --count ${`refs/heads/${branch}`} --not --remotes`.text());
+
+/**
+ * Return the repo's local branches and whether each can be cleaned up or is old enough to suggest.
+ * The branch checked out in the main worktree is left out unless it is removable. The default branch
+ * and branches in use by a worktree are never suggested.
  */
 export const getBranches = async ($: $Type, dir: string): Promise<BranchState[]> => {
-  const [branchLines, ignoredBranches] = await Promise.all([
-    // Branch names cannot contain spaces, so a space safely separates the name from its tracking info
-    $`git -C ${dir} branch --format '%(HEAD)%(refname:short) %(upstream:track)'`.lines(),
+  const [branchLines, ignoredBranches, defaultBranch, operationBranches] = await Promise.all([
+    // Branch names cannot contain spaces, so a space safely separates the fields
+    $`git -C ${dir} branch --format '%(HEAD)%(refname:short) %(committerdate:unix) %(if)%(worktreepath)%(then)used%(end) %(upstream:track)'`
+      .lines(),
     getIgnoredBranches($, dir).then((branches) => new Set(branches)),
+    getDefaultBranch($, dir),
+    getOperationBranches($, dir),
   ]);
 
   // A repo without any branches outputs a single empty line
   const entries = branchLines.filter((line) => line.length > 0).map((line) => {
     // %(HEAD) is "*" for the branch checked out in `dir` and " " otherwise
     const head = line.startsWith("*");
-    const [name = "", ...track] = line.slice(1).split(" ");
-    return { name, head, gone: track.join(" ") === "[gone]" };
+    const [name = "", date, used, ...track] = line.slice(1).split(" ");
+    return {
+      name,
+      head,
+      gone: track.join(" ") === "[gone]",
+      inUse: used === "used" || operationBranches.has(name),
+      age: daysSince(Number(date) * 1000),
+    };
   });
   const branches = entries.map(({ name }) => name);
   const mergedBranches = entries.filter(({ gone }) => gone).map(({ name }) => name);
@@ -217,12 +278,19 @@ export const getBranches = async ($: $Type, dir: string): Promise<BranchState[]>
     return merged || (parentBranch !== undefined && !branches.includes(parentBranch));
   };
 
-  return mapNotNullish(entries, ({ name, head }) => {
+  const states = await Promise.all(entries.map(async ({ name, head, inUse, age }) => {
     const removable = isRemovable(name);
-    return head && !removable
-      ? null
-      : { name, removable, ignored: removable && ignoredBranches.has(name) };
-  });
+    if (head && !removable) {
+      return null;
+    }
+
+    const ignored = removable && ignoredBranches.has(name);
+    const suggested = !removable && !inUse && name !== defaultBranch && age > MAX_AGE_DAYS;
+    const unpushed = suggested ? await countUnpushed($, dir, name) : 0;
+    return { name, removable, ignored, suggested, age, unpushed };
+  }));
+
+  return states.filter(isNotNull);
 };
 
 /**

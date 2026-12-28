@@ -5,7 +5,7 @@ import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { join } from "@std/path";
 import {
-  compareWorktrees,
+  compareStates,
   deleteBranches,
   deleteWorktrees,
   getBranches,
@@ -201,7 +201,7 @@ describe("getWorktreeAge", () => {
   });
 });
 
-describe("compareWorktrees", () => {
+describe("compareStates", () => {
   it("sorts removable, then suggested from oldest to newest, then the rest", () => {
     const state = (path: string, overrides: Partial<WorktreeState>): WorktreeState => ({
       path,
@@ -223,7 +223,7 @@ describe("compareWorktrees", () => {
       state("hidden-old", { age: 200 }),
       state("suggested-old", { suggested: true, age: 100 }),
       state("removable-2", { removable: true }),
-    ].toSorted(compareWorktrees);
+    ].toSorted(compareStates);
 
     expect(sorted.map(({ path }) => path)).toEqual([
       "removable-1",
@@ -465,29 +465,72 @@ describe("isDirty", () => {
   });
 });
 
+interface MockBranch {
+  head?: true;
+  /** Days since the branch's last commit */
+  age?: number;
+  /** Whether the branch is checked out in a worktree */
+  used?: true;
+  track?: string;
+}
+
+/** Mock the calls that `getBranches` always makes, before it counts unpushed commits */
+const branchCalls = (
+  branches: Record<string, MockBranch>,
+  { ignored, defaultRef }: { ignored?: string; defaultRef?: string } = {},
+): ExpectedCall[] => [
+  {
+    args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"],
+    ...(ignored ? { output: ignored } : { error: true }),
+  },
+  {
+    args: ["-C", dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ...(defaultRef ? { output: defaultRef } : { error: true }),
+  },
+  {
+    args: ["-C", dir, "worktree", "list", "--porcelain"],
+    output:
+      `worktree ${dir}\nHEAD 0000000000000000000000000000000000000000\nbranch refs/heads/main\n`,
+  },
+  {
+    args: [
+      "-C",
+      dir,
+      "branch",
+      "--format",
+      "%(HEAD)%(refname:short) %(committerdate:unix) %(if)%(worktreepath)%(then)used%(end) %(upstream:track)",
+    ],
+    output: Object.entries(branches).map(([name, { head, age = 0, used, track = "" }]) => {
+      const date = Math.floor(Date.now() / 1000) - age * 86_400;
+      return `${head ? "*" : " "}${name} ${date} ${head || used ? "used" : ""} ${track}\n`;
+    }).join(""),
+  },
+  { args: ["-C", dir, "rev-parse", "--absolute-git-dir"], output: "/dev/project/.git" },
+];
+
+const unpushedCall = (branch: string, count: number): ExpectedCall => ({
+  args: ["-C", dir, "rev-list", "--count", `refs/heads/${branch}`, "--not", "--remotes"],
+  output: `${count}\n`,
+});
+
 describe("getBranches", () => {
   it("returns every branch with its removable and ignored state", async () => {
-    using $ = mock$([{
-      args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"],
-      output: "deleted-upstream-backup orphaned-backup2 unmerged",
-    }, {
-      args: ["-C", dir, "branch", "--format", "%(HEAD)%(refname:short) %(upstream:track)"],
-      output: `*main
- deleted-upstream [gone]
- deleted-upstream-backup
- deleted-upstream-backup-branch
- deleted-upstream-backup2
- deleted-upstream-2 [gone]
- main-backup
- main-backup2
- orphaned-backup
- orphaned-backup-branch
- orphaned-backup2
- unmerged
-`,
-    }]);
+    using $ = mock$(branchCalls({
+      "main": { head: true },
+      "deleted-upstream": { track: "[gone]" },
+      "deleted-upstream-backup": {},
+      "deleted-upstream-backup-branch": {},
+      "deleted-upstream-backup2": {},
+      "deleted-upstream-2": { track: "[gone]" },
+      "main-backup": {},
+      "main-backup2": {},
+      "orphaned-backup": {},
+      "orphaned-backup-branch": {},
+      "orphaned-backup2": {},
+      "unmerged": {},
+    }, { ignored: "deleted-upstream-backup orphaned-backup2 unmerged" }));
 
-    expect(await getBranches($, dir)).toEqual([
+    expect(await getBranches($, dir)).toMatchObject([
       { name: "deleted-upstream", removable: true, ignored: false },
       { name: "deleted-upstream-backup", removable: true, ignored: true },
       { name: "deleted-upstream-backup-branch", removable: false, ignored: false },
@@ -503,33 +546,80 @@ describe("getBranches", () => {
   });
 
   it("keeps the checked out branch only when it is removable", async () => {
-    using $ = mock$([
-      { args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"], error: true },
-      {
-        args: ["-C", dir, "branch", "--format", "%(HEAD)%(refname:short) %(upstream:track)"],
-        output: " main \n*feature [gone]\n",
-      },
-    ]);
+    using $ = mock$(branchCalls({ main: {}, feature: { head: true, track: "[gone]" } }));
 
-    expect(await getBranches($, dir)).toEqual([
+    expect(await getBranches($, dir)).toMatchObject([
       { name: "main", removable: false, ignored: false },
       { name: "feature", removable: true, ignored: false },
     ]);
   });
 
   it("strips ahead and behind tracking info from branch names", async () => {
-    using $ = mock$([
-      { args: ["-C", dir, "config", "get", "cleanup.ignoredBranches"], error: true },
-      {
-        args: ["-C", dir, "branch", "--format", "%(HEAD)%(refname:short) %(upstream:track)"],
-        output: "*main \n staging [behind 1364]\n ahead [ahead 2]\n both [ahead 1, behind 2]\n",
-      },
-    ]);
+    using $ = mock$(branchCalls({
+      main: { head: true },
+      staging: { track: "[behind 1364]" },
+      ahead: { track: "[ahead 2]" },
+      both: { track: "[ahead 1, behind 2]" },
+    }));
 
-    expect(await getBranches($, dir)).toEqual([
+    expect(await getBranches($, dir)).toMatchObject([
       { name: "staging", removable: false, ignored: false },
       { name: "ahead", removable: false, ignored: false },
       { name: "both", removable: false, ignored: false },
+    ]);
+  });
+
+  it("suggests old branches that are not removable or checked out", async () => {
+    using $ = mock$([
+      ...branchCalls({
+        current: { head: true, age: 91 },
+        old: { age: 91 },
+        recent: { age: 90 },
+        "old-used": { age: 91, used: true },
+        "old-gone": { age: 91, track: "[gone]" },
+      }),
+      unpushedCall("old", 3),
+    ]);
+
+    expect(await getBranches($, dir)).toEqual([
+      { name: "old", removable: false, ignored: false, suggested: true, age: 91, unpushed: 3 },
+      { name: "recent", removable: false, ignored: false, suggested: false, age: 90, unpushed: 0 },
+      {
+        name: "old-used",
+        removable: false,
+        ignored: false,
+        suggested: false,
+        age: 91,
+        unpushed: 0,
+      },
+      { name: "old-gone", removable: true, ignored: false, suggested: false, age: 91, unpushed: 0 },
+    ]);
+  });
+
+  it("does not suggest the default branch", async () => {
+    using $ = mock$([
+      ...branchCalls(
+        { trunk: { age: 91 }, main: { age: 91 } },
+        { defaultRef: "refs/remotes/origin/trunk" },
+      ),
+      unpushedCall("main", 0),
+    ]);
+
+    expect(await getBranches($, dir)).toMatchObject([
+      { name: "trunk", suggested: false },
+      { name: "main", suggested: true },
+    ]);
+  });
+
+  it("does not suggest main when the default branch is unknown", async () => {
+    using $ = mock$([
+      ...branchCalls({ main: { age: 91 }, master: { age: 91 } }),
+      unpushedCall("master", 0),
+    ]);
+
+    expect(await getBranches($, dir)).toMatchObject([
+      { name: "main", suggested: false },
+      { name: "master", suggested: true },
     ]);
   });
 });

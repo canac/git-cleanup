@@ -98,7 +98,7 @@ describe("cleanup E2E", () => {
       "multiSelect",
       answers(
         [1], // remove cleanup-2
-        [0, 1, 2, 3, 7], // skip cleanup-test-2, cleanup-test-3, and cleanup-test-4
+        [0, 1, 2, 3, 6], // skip cleanup-test-2, cleanup-test-3, and cleanup-test-4
         [],
         [],
       ),
@@ -133,8 +133,8 @@ describe("cleanup E2E", () => {
         { selected: true, extra: false, text: "cleanup-test-1-backup3" },
         { selected: true, extra: false, text: "cleanup-test-2" },
         { selected: true, extra: false, text: "cleanup-test-3" },
-        { selected: false, extra: true, text: "cleanup-test-4" },
         { selected: true, extra: false, text: "orphan-backup3" },
+        { selected: false, extra: true, text: "cleanup-test-4" },
       ],
     });
 
@@ -270,6 +270,77 @@ describe("cleanup suggestions E2E", () => {
     expect(await describePrompt(multiSelectStub.calls[2]!.args[0])).toMatchObject({
       choices: [{ selected: true, extra: false, text: expect.stringMatching(/old-wt$/) }],
     });
+  });
+});
+
+/** Add an empty commit made `age` days ago to the branch checked out in `dir` */
+const commitDaysAgo = async (dir: string, age: number): Promise<void> => {
+  await $`git -C ${dir} commit --allow-empty -m Change`
+    .env("GIT_COMMITTER_DATE", new Date(Date.now() - (age + 0.5) * 86_400_000).toISOString());
+};
+
+describe("cleanup old branches E2E", () => {
+  it("suggests old branches that are not in use", async () => {
+    const dir = await Deno.makeTempDir();
+    const remote = `${dir}/remote`;
+    const repo = `${dir}/project`;
+    await $`git init --initial-branch trunk ${remote}`;
+    await commitDaysAgo(remote, 300);
+    await $`git clone ${remote} ${repo}`;
+
+    await $`git -C ${repo} switch -c unpushed`;
+    await commitDaysAgo(repo, 100);
+    await $`git -C ${repo} branch checked-out`;
+    await $`git -C ${repo} branch bisect`;
+    await $`git -C ${repo} branch rebase`;
+    await $`git -C ${repo} switch -c pushed trunk`;
+    await commitDaysAgo(repo, 200);
+    await $`git -C ${repo} push --set-upstream origin pushed`;
+    await $`git -C ${repo} switch -c current trunk`;
+    await $`git -C ${repo} commit --allow-empty -m Recent`;
+    await $`git -C ${repo} branch recent`;
+
+    await $`git -C ${repo} worktree add ${dir}/checked-out checked-out`;
+    await $`git -C ${repo} worktree add ${dir}/bisect bisect`;
+    await $`git -C ${dir}/bisect bisect start`;
+    await $`git -C ${dir}/bisect switch --detach`;
+    await $`git -C ${repo} worktree add ${dir}/rebase rebase`;
+    await $`git -C ${dir}/rebase rebase --force-rebase -x false trunk`.noThrow();
+
+    using multiSelectStub = stub(ui, "multiSelect", answers([], []));
+    await cleanup($, [repo]);
+
+    const { choices } = await describePrompt(multiSelectStub.calls[1]!.args[0]);
+    const labels = (extra: boolean) =>
+      choices.filter((choice) => choice.extra === extra).map(({ text }) => stripAnsiCode(text));
+    expect(labels(false)).toEqual([
+      "pushed (200 days old)",
+      "unpushed (100 days old) (1 unpushed)",
+    ]);
+    // Git's branch order depends on the user's branch.sort config
+    expect(labels(true).toSorted()).toEqual(["bisect", "checked-out", "rebase", "recent", "trunk"]);
+    expect(choices.some(({ selected }) => selected)).toBe(false);
+    // Leaving a suggested branch unselected does not ignore it
+    expect(await $`git -C ${repo} config get cleanup.ignoredBranches`.text()).toEqual("");
+  });
+
+  it("suggests an old branch once its worktree is deleted", async () => {
+    const dir = await Deno.makeTempDir();
+    const repo = `${dir}/project`;
+    const worktree = `${dir}/old-wt`;
+    await $`git init --initial-branch main ${repo}`;
+    await commitDaysAgo(repo, 100);
+    await $`git -C ${repo} worktree add ${worktree} -b old`;
+    const created = new Date(Date.now() - 100.5 * 86_400_000);
+    await Deno.utime(`${worktree}/.git`, created, created);
+
+    using multiSelectStub = stub(ui, "multiSelect", answers([0], [0]));
+    await cleanup($, [repo]);
+
+    expect(await describePrompt(multiSelectStub.calls[1]!.args[0])).toMatchObject({
+      choices: [{ selected: false, extra: false, text: expect.stringMatching(/^old /) }],
+    });
+    expect(await $`git -C ${repo} branch`.lines()).toEqual(["* main"]);
   });
 });
 
